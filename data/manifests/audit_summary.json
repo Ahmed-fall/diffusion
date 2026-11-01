@@ -1,0 +1,37 @@
+{
+  "total_scanned": 40000,
+  "corrupted_count": 0,
+  "corrupted_files": [],
+  "near_duplicates_removed": 5411,
+  "n_parent_blocks": 465,
+  "n_train_blocks": 325,
+  "n_val_blocks": 70,
+  "n_test_blocks": 70,
+  "leakage_overlaps": {
+    "train_val": 0,
+    "train_test": 0,
+    "val_test": 0
+  },
+  "split_counts": {
+    "test|Negative": 3039,
+    "test|Positive": 2191,
+    "train|Negative": 12108,
+    "train|Positive": 12015,
+    "val|Negative": 3250,
+    "val|Positive": 1986
+  },
+  "subsets": {
+    "tiny_100_pos": 100,
+    "seed_1000_balanced": {
+      "total": 1000,
+      "pos": 500,
+      "neg": 500
+    },
+    "val_locked_1000_balanced": {
+      "total": 1000,
+      "pos": 500,
+      "neg": 500
+    }
+  },
+  "seed": 42
+}

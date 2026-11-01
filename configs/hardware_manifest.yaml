@@ -1,0 +1,89 @@
+# Hardware manifest -- Phase 1A, Deliverable 5
+# Auto-populated from the live workstation on 2026-10-18.
+# Command sources: nvidia-smi, torch.cuda.get_device_properties, scripts/00_smoke_test.py
+
+schema_version: 1
+recorded_utc: "2026-10-18"
+
+development_workstation:
+  host_role: "Primary dev / training workstation"
+  os: "Linux (see uname)"
+  cpu_cores: 28
+  system_ram_gb: 30
+  gpu:
+    model: "NVIDIA GeForce RTX 5060 Laptop GPU"
+    vendor: "NVIDIA"
+    architecture: "Blackwell"
+    compute_capability: "12.0 (sm_120)"
+    vram_total_mib: 8151
+    vram_total_gb: 7.53
+    driver_version: "595.91.07"
+    max_cuda_runtime_driver: "13.2"
+    system_nvcc: "12.4"
+    bf16_supported: true
+    fp16_supported: true
+    cuda_available: true
+  software:
+    environment_name: "edge_diff (cloned from ssvep)"
+    python: "3.11.15"
+    torch: "2.13.0+cu132"
+    torchvision: "0.28.0+cu132"
+    cudnn: "92000"
+    diffusers: "0.41.0"
+    transformers: "5.20.1"
+    torchmetrics: "1.9.0"
+  smoke_test: "scripts/00_smoke_test.py -> PASSED (bf16 fwd/bwd, DDIM 20-step, bit-exact ckpt reload)"
+
+# ---------------------------------------------------------------------------
+# Provisional / target parameters (from the proposal's assumptions register).
+# These are NOT measured on the workstation; they are the deployment targets.
+# ---------------------------------------------------------------------------
+target_edge_deployment:
+  board: "NVIDIA Jetson Orin Nano 8GB (15W mode)"   # ASM-01 (provisional)
+  vram_gb: 8
+  role: "Offline/batch generator on-prem (ASM-02)"
+  assumptions_id: [ASM-01, ASM-02]
+
+# ---------------------------------------------------------------------------
+# DEVIATIONS from the proposal's provisional assumptions (recorded, not resolved)
+# ---------------------------------------------------------------------------
+deviations:
+  - id: DEV-01
+    vs_assumption: ASM-03
+    assumption_text: "Development workstation: single NVIDIA GPU with >= 12 GB VRAM."
+    observed: "NVIDIA GeForce RTX 5060 Laptop GPU with 7.53 GB VRAM."
+    impact: ">=12 GB assumed; actual is ~8 GB. Batch size 32 may need fallback."
+    mitigation: "bf16 autocast + auto-fallback to batch 16 with grad_accum=2 (effective 32)."
+    status: "open"
+  - id: DEV-02
+    vs_assumption: "Phase 1A pinned stack"
+    assumption_text: "torch==2.4.1+cu121, diffusers==0.31.0 (Python 3.11)."
+    observed: "RTX 5060 is Blackwell sm_120; torch 2.4.1+cu121 ships no sm_120 kernels."
+    impact: "Pinned torch cannot execute on this GPU."
+    mitigation: "Reused existing torch 2.13.0+cu132 (sm_120-capable) and diffusers 0.41.0."
+    status: "resolved-by-override"
+  - id: DEV-03
+    vs_assumption: "Parameter budget"
+    assumption_text: "Compact UNet ~22.5M parameters."
+    observed: "25,305,475 parameters (25.3M) for block_out_channels=(64,128,256,256), layers_per_block=2."
+    impact: "Within the <50M edge budget; runbook figure is approximate."
+    mitigation: "Retain architecture; record measured count."
+    status: "informational"
+
+data_sources:
+  ccic:
+    title: "Concrete Crack Images for Classification (CCIC) V2"
+    source_url: "https://data.mendeley.com/datasets/5y9wdsg2zt/2"
+    local_archive: "~/Downloads/Concrete Crack Images for Classification.rar"
+    archive_bytes: 241363336
+    extracted_to: "data/raw/ccic/{Positive,Negative}/"
+    n_positive: 20000
+    n_negative: 20000
+    image_size_native: "227x227"
+  crack500:
+    title: "CRACK500 (pavement crack datasets bundle)"
+    source_url: "https://github.com/fyangneil/pavement-crack-detection"
+    local_archive: "~/Downloads/pavement crack datasets-20210103T153625Z-001.zip"
+    archive_bytes: 1980983618
+    extracted_to: "data/raw/pavement_crack_datasets/"
+    layout: "CRACK500/{train,val,test}.txt + {traincrop,valcrop,testcrop}.zip (images+masks)"

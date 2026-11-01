@@ -1,0 +1,9 @@
+{
+  "seed": 42,
+  "ccic_scarcity": {
+    "pos": 50,
+    "neg": 50
+  },
+  "crack500_scarcity": 50,
+  "disjoint_from_seed_subsets": true
+}

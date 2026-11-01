@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
+
+# Data (large, reproducible from source archives)
+data/raw/
+data/manifests/*.csv
+!data/manifests/.gitkeep
+
+# Experiments / model artifacts
+experiments/**
+!experiments/.gitkeep
+
+# Weights and caches
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+.cache/
+wandb/

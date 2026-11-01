@@ -1,0 +1,67 @@
+# Provisional assumptions register -- Phase 1A, Deliverable 5 (Weeks 1-2)
+# All unspecified proposal parameters are governed by these assumptions so
+# execution can proceed without blocking. Revisit when the supervisor confirms.
+
+schema_version: 1
+recorded_utc: "2026-10-18"
+
+assumptions:
+  - id: ASM-01
+    parameter: "Target edge hardware platform"
+    assumption: "NVIDIA Jetson Orin Nano 8GB (embedded GPU, 15W mode)"
+    justification: >
+      Industry-standard entry-level edge AI module; enforces realistic memory
+      (<4.5 GB) and parameter (<50M) discipline.
+    verification_status: "unconfirmed -- awaiting supervisor"
+  - id: ASM-02
+    parameter: "Edge deployment role (online vs offline)"
+    assumption: >
+      Generator runs locally on-premise/edge node in batch augmentation mode
+      (<250 ms/image target); downstream classifier runs in real time
+      (<20 ms/image).
+    justification: >
+      Industrial cameras inspect parts at 20-50 FPS; synthetic data generation
+      occurs locally during model adaptation cycles to preserve factory data
+      privacy.
+    verification_status: "unconfirmed"
+  - id: ASM-03
+    parameter: "Development workstation hardware"
+    assumption: "Single NVIDIA GPU with >=12 GB VRAM, Linux (Ubuntu 22.04/24.04) or WSL2."
+    justification: >
+      Standard academic/internship compute baseline sufficient for batch size
+      16-32 at 128x128 resolution.
+    observed_deviation: "DEV-01 -- actual GPU is RTX 5060 Laptop, 7.53 GB VRAM."
+    verification_status: "partially-refuted (see hardware_manifest.deviations)"
+  - id: ASM-04
+    parameter: "Definition of 'rare seed subset' size"
+    assumption: "500 positive crack images (with a 100-image stress-test tier) sampled from cluster-partitioned CCIC."
+    justification: >
+      Mirrors real industrial defect dataset sizes (CRACK500 ~500 base images;
+      DeepCrack 300 train images; KolektorSDD2 356 defects).
+    verification_status: "adopted as explicit design parameter"
+  - id: ASM-05
+    parameter: "Baseline working image resolution"
+    assumption: >
+      Strategy 1 (Pixel DDIM): 128x128 RGB. Strategy 2 (Tiny-LDM + TAESD):
+      256x256 RGB (32x32x4 latent).
+    justification: >
+      128x128 preserves CCIC's native 227x227 crack morphology while enabling
+      4x faster training iteration than 256x256 pixel space.
+    verification_status: "adopted"
+
+execution_overrides:
+  - id: OVR-01
+    targets: "Phase 1A pinned stack"
+    original: "Python 3.11, torch==2.4.1+cu121, torchvision==0.19.1, diffusers==0.31.0"
+    override: "Python 3.11 (cloned env), torch==2.13.0+cu132, torchvision==0.28.0+cu132, diffusers==0.41.0"
+    reason: "RTX 5060 (sm_120) is unsupported by torch 2.4.1+cu121; driver is CUDA 13.2."
+  - id: OVR-02
+    targets: "Precision"
+    original: "fp16 GradScaler"
+    override: "bf16 autocast (Blackwell native)"
+    reason: "bf16 supported and more numerically stable; avoids GradScaler overflow."
+  - id: OVR-03
+    targets: "Batch size"
+    original: "batch_size=32"
+    override: "batch_size=32 if it fits, else 16 with gradient_accumulation_steps=2"
+    reason: "8 GB VRAM budget (DEV-01)."

@@ -1,0 +1,14 @@
+{
+  "seed": 42,
+  "n": 500,
+  "subset_size": 100,
+  "subsets": 50,
+  "KID_real_floor": {
+    "kid_mean": -7.422447379212826e-05,
+    "kid_std": 0.001242619240656495
+  },
+  "KID_noise_ceil": {
+    "kid_mean": 0.1794850081205368,
+    "kid_std": 0.009057833813130856
+  }
+}
