@@ -1,0 +1,191 @@
+{
+  "n_tiles": 20,
+  "crop_size": 256,
+  "scaling_factor": 1.0,
+  "elapsed_seconds": 0.29,
+  "median_masked_mae_0_255": 18.3218994140625,
+  "median_full_tile_ssim": 0.481616227914834,
+  "median_crack_contrast_retention": 0.9911923114285519,
+  "tiles": [
+    {
+      "file": "20160328_153813_641_1.jpg",
+      "mask_fraction": 0.1110076904296875,
+      "masked_mae_0_255": 18.104970932006836,
+      "ssim_full_tile": 0.4850372393079077,
+      "contrast_original": 39.22723388671875,
+      "contrast_reconstruction": 37.795738220214844,
+      "contrast_retention": 0.9635076062044596
+    },
+    {
+      "file": "20160324_170542_1_721.jpg",
+      "mask_fraction": 0.08184814453125,
+      "masked_mae_0_255": 16.17760467529297,
+      "ssim_full_tile": 0.5729020539650879,
+      "contrast_original": 46.99867248535156,
+      "contrast_reconstruction": 47.427452087402344,
+      "contrast_retention": 1.0091232279419047
+    },
+    {
+      "file": "20160328_151506_641_721.jpg",
+      "mask_fraction": 0.1212921142578125,
+      "masked_mae_0_255": 13.263177871704102,
+      "ssim_full_tile": 0.5724289501870722,
+      "contrast_original": 20.879287719726562,
+      "contrast_reconstruction": 22.027992248535156,
+      "contrast_retention": 1.055016461491802
+    },
+    {
+      "file": "20160328_153813_1_1081.jpg",
+      "mask_fraction": 0.1039886474609375,
+      "masked_mae_0_255": 18.87537384033203,
+      "ssim_full_tile": 0.4664293316418087,
+      "contrast_original": 29.100303649902344,
+      "contrast_reconstruction": 27.820053100585938,
+      "contrast_retention": 0.9560055948309425
+    },
+    {
+      "file": "20160324_165857_1_721.jpg",
+      "mask_fraction": 0.089447021484375,
+      "masked_mae_0_255": 23.667804718017578,
+      "ssim_full_tile": 0.3760097098085797,
+      "contrast_original": 52.00566864013672,
+      "contrast_reconstruction": 49.475921630859375,
+      "contrast_retention": 0.9513563218121006
+    },
+    {
+      "file": "20160328_153241_641_721.jpg",
+      "mask_fraction": 0.1526336669921875,
+      "masked_mae_0_255": 14.225632667541504,
+      "ssim_full_tile": 0.46244429520516533,
+      "contrast_original": 18.499839782714844,
+      "contrast_reconstruction": 18.399581909179688,
+      "contrast_retention": 0.9945806085505221
+    },
+    {
+      "file": "20160328_151056_1281_361.jpg",
+      "mask_fraction": 0.047210693359375,
+      "masked_mae_0_255": 24.145658493041992,
+      "ssim_full_tile": 0.3580659749534864,
+      "contrast_original": 48.070556640625,
+      "contrast_reconstruction": 46.89744567871094,
+      "contrast_retention": 0.9755960603767452
+    },
+    {
+      "file": "20160405_172849_1_1081.jpg",
+      "mask_fraction": 0.174957275390625,
+      "masked_mae_0_255": 27.819292068481445,
+      "ssim_full_tile": 0.5082624437832254,
+      "contrast_original": 27.81787872314453,
+      "contrast_reconstruction": 26.63671875,
+      "contrast_retention": 0.9575395383343229
+    },
+    {
+      "file": "20160324_170655_1921_361.jpg",
+      "mask_fraction": 0.16998291015625,
+      "masked_mae_0_255": 22.65047836303711,
+      "ssim_full_tile": 0.4781952165217603,
+      "contrast_original": 36.15557861328125,
+      "contrast_reconstruction": 34.70226287841797,
+      "contrast_retention": 0.959803831369762
+    },
+    {
+      "file": "20160328_151243_1_1.jpg",
+      "mask_fraction": 0.02117919921875,
+      "masked_mae_0_255": 16.764888763427734,
+      "ssim_full_tile": 0.6437195188335902,
+      "contrast_original": 14.768661499023438,
+      "contrast_reconstruction": 15.401702880859375,
+      "contrast_retention": 1.042863829053012
+    },
+    {
+      "file": "20160330_170922_1921_721.jpg",
+      "mask_fraction": 0.051666259765625,
+      "masked_mae_0_255": 6.639003753662109,
+      "ssim_full_tile": 0.7952093585326144,
+      "contrast_original": 14.71917724609375,
+      "contrast_reconstruction": 14.820053100585938,
+      "contrast_retention": 1.0068533623045377
+    },
+    {
+      "file": "20160328_153845_1281_361.jpg",
+      "mask_fraction": 0.08941650390625,
+      "masked_mae_0_255": 17.704721450805664,
+      "ssim_full_tile": 0.5271385583700934,
+      "contrast_original": 45.36322784423828,
+      "contrast_reconstruction": 45.48628234863281,
+      "contrast_retention": 1.0027126487739597
+    },
+    {
+      "file": "20160222_115847_641_361.jpg",
+      "mask_fraction": 0.0211181640625,
+      "masked_mae_0_255": 20.738679885864258,
+      "ssim_full_tile": 0.4734420716712462,
+      "contrast_original": 89.15208435058594,
+      "contrast_reconstruction": 81.372314453125,
+      "contrast_retention": 0.91273597298222
+    },
+    {
+      "file": "20160307_145113_1_361.jpg",
+      "mask_fraction": 0.114898681640625,
+      "masked_mae_0_255": 12.707038879394531,
+      "ssim_full_tile": 0.6701668603907253,
+      "contrast_original": 45.899925231933594,
+      "contrast_reconstruction": 46.506988525390625,
+      "contrast_retention": 1.013225801357835
+    },
+    {
+      "file": "20160307_145107_1281_361.jpg",
+      "mask_fraction": 0.0456085205078125,
+      "masked_mae_0_255": 8.511653900146484,
+      "ssim_full_tile": 0.3669384296177691,
+      "contrast_original": 71.30673217773438,
+      "contrast_reconstruction": 73.68524169921875,
+      "contrast_retention": 1.033356030333235
+    },
+    {
+      "file": "20160328_150933_641_361.jpg",
+      "mask_fraction": 0.04022216796875,
+      "masked_mae_0_255": 26.142641067504883,
+      "ssim_full_tile": 0.4024802143274568,
+      "contrast_original": 26.99603271484375,
+      "contrast_reconstruction": 27.34088134765625,
+      "contrast_retention": 1.0127740485594716
+    },
+    {
+      "file": "20160316_143629_1281_721.jpg",
+      "mask_fraction": 0.047943115234375,
+      "masked_mae_0_255": 18.538827896118164,
+      "ssim_full_tile": 0.6173280816809066,
+      "contrast_original": 34.362342834472656,
+      "contrast_reconstruction": 33.943260192871094,
+      "contrast_retention": 0.9878040143065817
+    },
+    {
+      "file": "20160328_151657_1281_1081.jpg",
+      "mask_fraction": 0.077239990234375,
+      "masked_mae_0_255": 27.79428482055664,
+      "ssim_full_tile": 0.3407483047494291,
+      "contrast_original": 40.903480529785156,
+      "contrast_reconstruction": 37.06708526611328,
+      "contrast_retention": 0.9062085863114195
+    },
+    {
+      "file": "20160222_115324_641_361.jpg",
+      "mask_fraction": 0.04779052734375,
+      "masked_mae_0_255": 31.41390037536621,
+      "ssim_full_tile": 0.30501852085861586,
+      "contrast_original": 49.58533477783203,
+      "contrast_reconstruction": 44.02259826660156,
+      "contrast_retention": 0.8878148844581889
+    },
+    {
+      "file": "20160330_170848_1921_721.jpg",
+      "mask_fraction": 0.0731353759765625,
+      "masked_mae_0_255": 7.889074325561523,
+      "ssim_full_tile": 0.7948376639184218,
+      "contrast_original": 14.650215148925781,
+      "contrast_reconstruction": 15.954643249511719,
+      "contrast_retention": 1.0890381531824522
+    }
+  ]
+}

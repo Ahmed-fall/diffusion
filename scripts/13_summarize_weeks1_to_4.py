@@ -67,26 +67,35 @@ def sec_from_ms(ms):
 
 
 def build_matrix():
+    def get_kf(d):
+        """Safely extract KID and FID from various possible dictionary keys."""
+        sub = d.get("pos_kid_fid") or d.get("pos_kid_fid_128") or d.get("pos_kid_fid_256") or {}
+        return sub.get("KID_mean"), sub.get("FID")
+
     # --- EXP-002 pixel baseline chain
     for ep in sorted(glob.glob(str(EXP / "EXP_002_baseline_pixel_128/eval_*/eval_metrics.json"))):
         d = jload(ep)
         if not d:
             continue
         lat = d.get("latency", {})
+        kid, fid = get_kf(d)
         add_row("RTX 5060 Laptop", "pixel UNet2DModel 25.3M (EXP-002)", d.get("num_inference_steps", 20),
                 "bf16", sec_from_ms(lat.get("ms_per_img_batch16")),
-                round(float(1000 * (lat.get("peak_vram_gb") or 0))), fmt(d["pos_kid_fid"]["KID_mean"]),
-                fmt(d["pos_kid_fid"]["FID"], 1), "n/a", "n/a")
+                round(float(1000 * (lat.get("peak_vram_gb") or 0))), fmt(kid),
+                fmt(fid, 1), "n/a", "n/a")
+                
     for tag in ("EXP_002b_snredge_pixel",):
         for ep in sorted(glob.glob(str(EXP / f"{tag}/eval_*/eval_metrics.json"))):
             d = jload(ep)
             if not d:
                 continue
             lat = d.get("latency", {})
+            kid, fid = get_kf(d)
             add_row("RTX 5060 Laptop", "pixel UNet2DModel 25.3M (MinSNR+Sobel, EXP-002b)",
                     d.get("num_inference_steps", 20), "bf16", sec_from_ms(lat.get("ms_per_img_batch16")),
-                    round(float(1000 * (lat.get("peak_vram_gb") or 0))), fmt(d["pos_kid_fid"]["KID_mean"]),
-                    fmt(d["pos_kid_fid"]["FID"], 1), "n/a", "n/a")
+                    round(float(1000 * (lat.get("peak_vram_gb") or 0))), fmt(kid),
+                    fmt(fid, 1), "n/a", "n/a")
+                    
     # heavy rows with IC-LPIPS
     for tag, name in (("EXP_002_baseline_pixel_128", "pixel EXP-002 heavy"),
                       ("EXP_002b_snredge_pixel", "pixel EXP-002b heavy"),
@@ -98,33 +107,37 @@ def build_matrix():
                 continue
             lat = d.get("latency", {})
             ic = d.get("pos_ic_lpips", {}).get("IC_LPIPS_mean", "n/a")
+            kid, fid = get_kf(d)
             add_row("RTX 5060 Laptop", name, d.get("num_inference_steps", 20), "bf16",
                     sec_from_ms(lat.get("ms_per_img_batch16")),
                     round(float(1000 * (lat.get("peak_vram_gb") or 0))),
-                    fmt(d["pos_kid_fid"]["KID_mean"]), fmt(d["pos_kid_fid"]["FID"], 1),
+                    fmt(kid), fmt(fid, 1),
                     fmt(ic), "n/a")
+                    
     # latent evals (04b) dual-resolution
     for ep in sorted(glob.glob(str(EXP / "EXP_003_latent_tiny_ldm/eval_*/eval_metrics.json"))):
         d = jload(ep)
         if not d:
             continue
         lat = d.get("latency", {})
+        kid, fid = get_kf(d)
         add_row("RTX 5060 Laptop", "latent LDM 14.7M + TAESD (EXP-003)", d.get("num_inference_steps", 20),
                 "bf16", sec_from_ms(lat.get("ms_per_img_batch16_e2e")),
                 round(float(1000 * (lat.get("peak_vram_gb") or 0))),
-                fmt(d.get("pos_kid_fid_128", {}).get("KID_mean")),
-                fmt(d.get("pos_kid_fid_128", {}).get("FID"), 1), "n/a", "n/a")
+                fmt(kid), fmt(fid, 1), "n/a", "n/a")
+                
     for tag in ("EXP_003b_snredge_latent",):
         for ep in sorted(glob.glob(str(EXP / f"{tag}/eval_*/eval_metrics.json"))):
             d = jload(ep)
             if not d:
                 continue
             lat = d.get("latency", {})
+            kid, fid = get_kf(d)
             add_row("RTX 5060 Laptop", "latent LDM 14.7M + TAESD (MinSNR+Sobel, EXP-003b)",
                     d.get("num_inference_steps", 20), "bf16", sec_from_ms(lat.get("ms_per_img_batch16_e2e")),
                     round(float(1000 * (lat.get("peak_vram_gb") or 0))),
-                    fmt(d.get("pos_kid_fid_128", {}).get("KID_mean")),
-                    fmt(d.get("pos_kid_fid_128", {}).get("FID"), 1), "n/a", "n/a")
+                    fmt(kid), fmt(fid, 1), "n/a", "n/a")
+                    
     # classical control
     for ep in sorted(glob.glob(str(EXP / "EXP_004_classical_aug/eval_metrics.json"))):
         d = jload(ep)
@@ -133,6 +146,7 @@ def build_matrix():
         p = d.get("pos", {})
         add_row("CPU", "classical aug control (mask folds)", "-", "fp32", "n/a", "n/a",
                 fmt(p.get("KID_mean")), fmt(p.get("FID"), 1), "n/a", "n/a")
+                
     # teacher + student stage-2
     for ep in sorted(glob.glob(str(EXP / "EXP_006_masked_inpaint_teacher/eval_teacher.json"))):
         d = jload(ep)
@@ -142,6 +156,7 @@ def build_matrix():
                 sec_from_ms(d.get("ms_per_img_b16")),
                 round(float(1000 * (d.get("peak_vram_gb") or 0))),
                 fmt(d.get("pos_KID_mean_128")), fmt(d.get("pos_FID_128"), 1), "n/a", "n/a")
+                
     for ep in sorted(glob.glob(str(EXP / "EXP_007_fewstep_distill/eval_student.json"))):
         d = jload(ep)
         if not d:
@@ -152,6 +167,7 @@ def build_matrix():
                     "bf16", sec_from_ms(r.get("ms_per_img_b16")),
                     round(float(1000 * (r.get("peak_vram_gb") or 0))),
                     fmt(r.get("pos_KID_mean_128")), fmt(r.get("pos_FID_128"), 1), "n/a", kid_gate)
+                    
     # D_syn + gate
     gs = jload(EXP / "EXP_008_rejection_gate/gate_stats.json")
     abl = (jload(EXP / "EXP_008_rejection_gate/eval_dsyn.json") or {}).get("ablation_kid_128", {})
@@ -162,8 +178,8 @@ def build_matrix():
         add_row("RTX 5060 Laptop", f"D_syn {tag} (rejection gate)", 20, "bf16", "n/a", "n/a",
                 fmt(r.get("KID_mean")), fmt(r.get("FID"), 1), "n/a",
                 fmt(gs.get("accept_rate") if gs else "n/a"))
+                
     return pd.DataFrame(rows_matrix)
-
 
 def build_report(df, args):
     d002 = jload(EXP / "EXP_002_baseline_pixel_128/eval_full_010000/eval_metrics.json")
