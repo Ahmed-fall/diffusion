@@ -8,9 +8,21 @@ data/raw/
 data/manifests/*.csv
 !data/manifests/.gitkeep
 
+# Generated synthetic image outputs (keep their small manifests)
+data/synthetic/_smoke/
+data/synthetic/**/syn_*.png
+
 # Experiments / model artifacts
 experiments/**
 !experiments/.gitkeep
+
+# Reproducible report exports; build with scripts/14b_export_report_visuals.py
+/report_visual_examples/
+/report_visual_examples.zip
+
+# Generated diagnostics and raw run logs; retain JSON, CSV, and Markdown summaries
+/records/*.png
+/records/*.log
 
 # Weights and caches
 *.pt
