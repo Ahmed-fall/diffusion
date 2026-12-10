@@ -1,0 +1,26 @@
+{
+  "eta_0": {
+    "lapvar_median": 0.7147087545955881,
+    "lapvar_mean": 0.7065119874243642,
+    "lapvar_p90": 1.1448268037683822,
+    "contrast_median": 52.837371826171875,
+    "otsu_iou_median": 0.5416939402793779,
+    "seed_note": "per-chunk seeds SEED+999+i0; baseline references in records/diag_thin_mask_lapvar.json"
+  },
+  "eta_0.5": {
+    "lapvar_median": 0.5848103841145833,
+    "lapvar_mean": 0.5851882186590456,
+    "lapvar_p90": 0.9441165939031864,
+    "contrast_median": 50.41747283935547,
+    "otsu_iou_median": 0.5543233658979366,
+    "seed_note": "per-chunk seeds SEED+999+i0; baseline references in records/diag_thin_mask_lapvar.json"
+  },
+  "eta_1.0": {
+    "lapvar_median": 0.4042025696997549,
+    "lapvar_mean": 0.43289084341011785,
+    "lapvar_p90": 0.6523530369178921,
+    "contrast_median": 45.97649383544922,
+    "otsu_iou_median": 0.5429507804816692,
+    "seed_note": "per-chunk seeds SEED+999+i0; baseline references in records/diag_thin_mask_lapvar.json"
+  }
+}

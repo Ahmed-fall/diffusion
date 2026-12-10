@@ -55,10 +55,13 @@ def find_eval_metrics(patterns):
 rows_matrix = []
 
 
-def add_row(hw, backbone, steps, prec, secimg, ram_mb, kid, fid, iclp, gate):
+def add_row(hw, backbone, steps, prec, secimg, ram_mb, kid, fid, iclp, gate,
+            kid_crop="n/a", contrast="n/a", iou="n/a"):
     rows_matrix.append(dict(Hardware=hw, **{"Model Backbone": backbone}, Steps=steps,
                             Precision=prec, **{"Sec/Img": secimg}, **{"RAM/VRAM (MB)": ram_mb},
                             KID=kid, FID=fid, **{"IC-LPIPS": iclp},
+                            **{"Crack-Crop KID": kid_crop}, **{"Contrast Retention": contrast},
+                            **{"Mask IoU": iou},
                             **{"Gate Acceptance Rate": gate}))
 
 
@@ -147,35 +150,46 @@ def build_matrix():
         add_row("CPU", "classical aug control (mask folds)", "-", "fp32", "n/a", "n/a",
                 fmt(p.get("KID_mean")), fmt(p.get("FID"), 1), "n/a", "n/a")
                 
-    # teacher + student stage-2
-    for ep in sorted(glob.glob(str(EXP / "EXP_006_masked_inpaint_teacher/eval_teacher.json"))):
-        d = jload(ep)
+    # --- stage-2 current chain: EXP-010 / EXP-014 teachers, EXP-015 student
+    for tag, name in (("EXP_010_masked_inpaint_teacher_hardlatent", "inpaint teacher hard-mask (EXP-010, ddim-20)"),
+                      ("EXP_014_masked_inpaint_teacher_geomaug", "inpaint teacher geomaug (EXP-014, ddim-20)")):
+        d = jload(EXP / tag / "eval_teacher.json")
         if not d:
             continue
-        add_row("RTX 5060 Laptop", "inpaint teacher LoRA r16a32 (latent, ddim-20)", 20, "bf16",
+        add_row("RTX 5060 Laptop", name, d.get("steps", 20), "bf16",
                 sec_from_ms(d.get("ms_per_img_b16")),
                 round(float(1000 * (d.get("peak_vram_gb") or 0))),
-                fmt(d.get("pos_KID_mean_128")), fmt(d.get("pos_FID_128"), 1), "n/a", "n/a")
-                
-    for ep in sorted(glob.glob(str(EXP / "EXP_007_fewstep_distill/eval_student.json"))):
-        d = jload(ep)
-        if not d:
+                fmt(d.get("pos_KID_mean_128")), fmt(d.get("pos_FID_128"), 1), "n/a", "n/a",
+                fmt(d.get("crack_crop_KID_mean_128")), fmt(d.get("crack_contrast_retention")),
+                fmt(d.get("mask_otsu_iou_median")))
+
+    dstu = jload(EXP / "EXP_015_student_direct_x0/eval_student_direct_x0.json")
+    if dstu:
+        add_row("RTX 5060 Laptop", "direct-x0 one-step student (EXP-015, EMA)", 1, "bf16",
+                "n/a",
+                round(float(1000 * (dstu.get("peak_vram_gb") or 0))),
+                fmt(dstu.get("pos_KID_mean_128")), fmt(dstu.get("pos_FID_128"), 1), "n/a", "n/a",
+                fmt(dstu.get("crack_crop_KID_mean_128")), fmt(dstu.get("crack_contrast_retention")),
+                fmt(dstu.get("mask_otsu_iou_median")))
+
+    dvar = jload(EXP / "EXP_018_student_raw_vs_ema/eval_student_variants.json")
+    for name in ("raw", "ema"):
+        r = (dvar or {}).get("variants", {}).get(name)
+        if not r:
             continue
-        for key, r in sorted(d.items()):
-            kid_gate = "PASS" if (r.get("pos_KID_mean_128", 1) or 1) < 0.09 and r.get("steps", 0) in (2, 4) else "n/a"
-            add_row("RTX 5060 Laptop", f"few-step TinyUNet LCD student ({key})", r.get("steps", "n/a"),
-                    "bf16", sec_from_ms(r.get("ms_per_img_b16")),
-                    round(float(1000 * (r.get("peak_vram_gb") or 0))),
-                    fmt(r.get("pos_KID_mean_128")), fmt(r.get("pos_FID_128"), 1), "n/a", kid_gate)
-                    
-    # D_syn + gate
-    gs = jload(EXP / "EXP_008_rejection_gate/gate_stats.json")
-    abl = (jload(EXP / "EXP_008_rejection_gate/eval_dsyn.json") or {}).get("ablation_kid_128", {})
+        add_row("RTX 5060 Laptop", f"direct-x0 1-step student {name.upper()} (EXP-018)", 1, "bf16",
+                "n/a", "n/a", fmt(r.get("pos_KID_mean_128")), fmt(r.get("pos_FID_128"), 1),
+                "n/a", "n/a", fmt(r.get("crack_crop_KID_mean_128")),
+                fmt(r.get("crack_contrast_retention")), fmt(r.get("mask_otsu_iou_median")))
+
+    # D_syn + gate (current EXP-016 run)
+    gs = jload(EXP / "EXP_016_rejection_gate_geomaug/gate_stats.json")
+    abl = (jload(EXP / "EXP_016_rejection_gate_geomaug/eval_dsyn.json") or {}).get("ablation_kid_128", {})
     for tag in ("unfiltered_first500", "accepted_all"):
         r = abl.get(tag)
         if not r:
             continue
-        add_row("RTX 5060 Laptop", f"D_syn {tag} (rejection gate)", 20, "bf16", "n/a", "n/a",
+        add_row("RTX 5060 Laptop", f"D_syn {tag} (harmonized, EXP-016 gate)", 20, "bf16", "n/a", "n/a",
                 fmt(r.get("KID_mean")), fmt(r.get("FID"), 1), "n/a",
                 fmt(gs.get("accept_rate") if gs else "n/a"))
                 
@@ -186,10 +200,11 @@ def build_report(df, args):
     d002b = find_eval_metrics([EXP / "EXP_002b_snredge_pixel/eval_full_*/eval_metrics.json"])
     d003 = find_eval_metrics([EXP / "EXP_003_latent_tiny_ldm/eval_0*/eval_metrics.json"])
     msj = jload(EXP / "EXP_005_mask_synthesis/mask_stats.json")
-    idt = jload(EXP / "EXP_006_masked_inpaint_teacher/eval_teacher.json")
-    istu = jload(EXP / "EXP_007_fewstep_distill/eval_student.json")
-    gs = jload(EXP / "EXP_008_rejection_gate/gate_stats.json")
-    abl = (jload(EXP / "EXP_008_rejection_gate/eval_dsyn.json") or {})
+    idt10 = jload(EXP / "EXP_010_masked_inpaint_teacher_hardlatent/eval_teacher.json")
+    idt14 = jload(EXP / "EXP_014_masked_inpaint_teacher_geomaug/eval_teacher.json")
+    istu = jload(EXP / "EXP_015_student_direct_x0/eval_student_direct_x0.json")
+    gs = jload(EXP / "EXP_016_rejection_gate_geomaug/gate_stats.json")
+    abl = (jload(EXP / "EXP_016_rejection_gate_geomaug/eval_dsyn.json") or {})
     ref = jload(ROOT / "data/manifests/reference_bands.json")
     ceilv = (ref or {}).get("ceil_band", {}).get("mean", 0.17949)
     band = "**KID_128 accept band: < 0.1614** (reference floor-ceil calibration)" if not ref else \
@@ -209,12 +224,12 @@ def build_report(df, args):
              f"verdict {(msj or {}).get('verdict', 'PENDING')} (RTX-only statistics: area ratio "
              f"{fmt((msj or {}).get('area_ratio_syn_real'))}, comps ratio "
              f"{fmt(((msj or {}).get('synthetic_masks', {}).get('components_mean', 0) / max(1e-9, (msj or {}).get('real_masks', {}).get('components_mean', 1))))}",
-             f"- Inpaint teacher: {json.dumps({k: idt[k] for k in ('pos_KID_mean_128', 'pos_FID_128', 'ms_per_img_b16') if k in (idt or {})}) if idt else 'PENDING'}.",
-             (f"- Student 1/2/4 steps: " + "; ".join(
-                 f"{k}: KID {fmt(v.get('pos_KID_mean_128'))}, {fmt(v.get('ms_per_img_b16'), 2)} ms/img"
-                 for k, v in sorted((istu or {}).items())) if istu else "- Student 1/2/4 steps: PENDING."),
-             "", "### Rejection gate + D_syn",
-             f"- thresholds: {json.dumps({k: gs[k] for k in ('tau_blur', 'tau_upper', 'tau_bg', 'tau_defect', 'n_raw', 'n_accepted', 'accept_rate') if k in (gs or {})})}." if gs else "- gate: PENDING",
+             f"- Inpaint teacher EXP-010 (hard-mask): {json.dumps({k: idt10[k] for k in ('pos_KID_mean_128', 'pos_FID_128', 'crack_crop_KID_mean_128', 'crack_contrast_retention', 'mask_otsu_iou_median', 'ms_per_img_b16') if k in (idt10 or {})}) if idt10 else 'PENDING'}.",
+             f"- Inpaint teacher EXP-014 (geomaug; shortcut-LoRA + cond local_v1): {json.dumps({k: idt14[k] for k in ('pos_KID_mean_128', 'pos_FID_128', 'crack_crop_KID_mean_128', 'crack_contrast_retention', 'mask_otsu_iou_median', 'ms_per_img_b16') if k in (idt14 or {})}) if idt14 else 'PENDING'}.",
+             f"- Direct-x0 1-step student EXP-015: {json.dumps({k: istu[k] for k in ('pos_KID_mean_128', 'pos_FID_128', 'crack_crop_KID_mean_128', 'crack_contrast_retention', 'mask_otsu_iou_median') if k in (istu or {})}) if istu else 'PENDING'}.",
+             "- Legacy EXP-006/007/008 chain: REJECTED (see records/decisions.md deprecation block); artifacts retained in experiments/.",
+             "", "### Rejection gate + D_syn (EXP-016; EXP-014 teacher, hard masks, wave streaming)",
+             f"- thresholds: {json.dumps({k: gs[k] for k in ('tau_blur', 'tau_upper', 'tau_bg', 'tau_defect', 'latent_mask_thr', 'n_generated', 'n_accepted', 'accept_rate') if k in (gs or {})})}." if gs else "- gate: PENDING",
              ("- ablation KID@128: " + "; ".join(f"{t}: {fmt(r.get('KID_mean'))}" for t, r in (abl.get('ablation_kid_128') or {}).items())) if abl else "- ablation: PENDING",
              "", "### Gate bands", band, "",
              "## Benchmark matrix", df.to_markdown(index=False) if len(df) else "(empty)",
@@ -228,11 +243,14 @@ def append_decisions(args, df):
     txt = fp.read_text(encoding="utf-8") if fp.exists() else "# Decisions log\n"
     block = [f"\n## Weeks 1-4 session conclusions ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
              "- Stage 1: exact-LPIPS pyramid eval (OOM fixed), DPMSolver++ corrected, latent dual-res evals live.",
-             "- Stage 2: mask synthesis calibrated PASS; masked-inpaint LoRA teacher (9-ch latent instance); "
-             "LCD few-step TinyUNet student with EMA x0-consistency anchor chain (shared-eps coherent DDIM-eta-0).",
-             "- Stage 2: rejection gate = [LapVar in ref band] AND [SSIM_bg > 0.95] AND [calibrated LPIPS(defect, own bg) >= 0.35]; "
-             "D_syn accepted-only bundle written with manifest.",
-             f"- Matrix rows: {len(df)}."] + (["## Benchmark rows (CSV)"] if False else [])
+             "- Stage-2 chain re-established on hard-latent accents: mask synthesis (EXP-005) calibrated; teachers "
+             "EXP-010 (hard masks, cond v1) and EXP-014 (geomaug, shortcut-only LoRA, cond local_v1) accepted; "
+             "student = direct-x0 1-step (EXP-015); legacy LCD chain EXP-006/007/008 rejected (training+distill "
+             "defects; see decisions.md deprecation block).",
+             "- Stage 2: rejection gate (EXP-016) = [LapVar in ref band] AND [SSIM_bg > 0.95] AND [calibrated "
+             "LPIPS(defect, own bg) >= 0.35]; wave streaming stops at n_target accepted; ablation compares "
+             "harmonized-vs-harmonized (unfiltered first 500 vs accepted all).",
+             f"- Matrix rows: {len(df)}."]
     fp.write_text(txt + "\n".join(block) + "\n", encoding="utf-8")
 
 

@@ -1,0 +1,18 @@
+{
+  "raw": {
+    "n_latent_cells": 37,
+    "lapvar_median": 0.2125,
+    "lapvar_mean": 0.2406,
+    "contrast_median": 0.9929,
+    "otsu_iou_median": 0.1125,
+    "roundtrip_p20_ref": 2.5468677236519603
+  },
+  "thin13px": {
+    "n_latent_cells": 141,
+    "lapvar_median": 0.6746,
+    "lapvar_mean": 0.8042,
+    "contrast_median": 33.4772,
+    "otsu_iou_median": 0.4711,
+    "roundtrip_p20_ref": 2.5468677236519603
+  }
+}

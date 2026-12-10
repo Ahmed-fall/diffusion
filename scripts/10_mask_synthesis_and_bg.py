@@ -72,7 +72,7 @@ def estimate_orientation_prior(mask_paths, rng) -> tuple[float, float]:
 
 
 def _walk_strand(h, w, rng, theta_base, sigma_base, max_spawn_depth=1, depth=0,
-                 y0=None, x0=None, w_scale=1.0):
+                 y0=None, x0=None, w_scale=1.0, inward=False):
     """One stochastic fracture strand; returns a list of filament traces
     (each a list of (y, x, u, radius)). Branch children are emitted as
     separate filaments starting at the branch point, so densification
@@ -85,6 +85,12 @@ def _walk_strand(h, w, rng, theta_base, sigma_base, max_spawn_depth=1, depth=0,
                   else rng.uniform(0.15, 0.85) * (w - 1))
     else:
         y, x = float(y0), float(x0)
+    # inward=True (paper pipeline): orientation is defined mod pi, so a strand that
+    # starts on the left edge but points left would leave the image at once and
+    # leave an empty mask (~10% of the legacy EXP-005 bank). Turn it around.
+    if inward and y0 is None and x == 0.0 and np.cos(theta_prev) < 0:
+        theta_prev += np.pi
+        theta_base += np.pi
     mu_theta, sigma_theta = 0.3, 0.18   # stable AR(2) momentum + per-step angle noise
     kappa = 0.04                        # weak mean reversion toward theta_base
     mu_step, sigma_step = 3.2, 1.2      # anisotropic axial step (px)
@@ -109,7 +115,8 @@ def _walk_strand(h, w, rng, theta_base, sigma_base, max_spawn_depth=1, depth=0,
         if depth < max_spawn_depth and rng.random() < p_branch:
             filaments.extend(_walk_strand(h, w, rng, th_1 + rng.normal(0, np.pi / 5),
                                           max(0.6, sigma_theta), max_spawn_depth,
-                                          depth + 1, y0=y, x0=x, w_scale=0.6 * w_scale))
+                                          depth + 1, y0=y, x0=x, w_scale=0.6 * w_scale,
+                                          inward=inward))
     return filaments
 
 
@@ -147,13 +154,13 @@ def _densify(trace):
 
 
 def synthesize_mask(h=256, w=256, rng=None, theta_base=np.pi / 2, sigma_base=1.2,
-                    feather_sigma=1.2):
+                    feather_sigma=1.2, inward=False):
     rng = rng or np.random.default_rng()
     m = np.zeros((h, w), dtype=bool)
     n_strands = int(rng.poisson(2.2) + 1)
     for _ in range(n_strands):
         tb = theta_base + rng.normal(0, sigma_base)
-        for fil in _walk_strand(h, w, rng, tb, sigma_base):
+        for fil in _walk_strand(h, w, rng, tb, sigma_base, inward=inward):
             m |= _rasterize(_densify(fil), h, w)
     m = opening(m, disk(1))          # remove salt noise, keep topology
     lab = sk_label(m)                # drop isolated specks (< ~0.05% area)

@@ -6,6 +6,7 @@ latent], and its output is the final x0 latent directly; it does not invert an
 epsilon prediction at t=999.
 """
 import argparse
+import os
 import json
 import time
 from pathlib import Path
@@ -163,8 +164,8 @@ def main():
     ap.add_argument("--teacher_ckpt", default="experiments/EXP_014_masked_inpaint_teacher_geomaug/ckpt_inpaint_teacher.pt")
     ap.add_argument("--base_ckpt", default="experiments/EXP_003_latent_tiny_ldm/checkpoints/ckpt_step_015000.pt")
     ap.add_argument("--val_csv", default="data/manifests/val_locked_1000_balanced.csv")
-    ap.add_argument("--mask_bank", default="experiments/EXP_005_mask_synthesis/synthetic_masks_fp16.npy")
-    ap.add_argument("--bg_manifest", default="data/manifests/background_manifest.csv")
+    ap.add_argument("--mask_bank", default=os.environ.get("DIFFRES_MASK_BANK", "experiments/EXP_005_mask_synthesis/synthetic_masks_fp16.npy"))
+    ap.add_argument("--bg_manifest", default=os.environ.get("DIFFRES_BG_MANIFEST", "data/manifests/background_manifest.csv"))
     ap.add_argument("--out_dir", default="experiments/EXP_015_student_direct_x0")
     ap.add_argument("--train_pairs", type=int, default=4096)
     ap.add_argument("--val_pairs", type=int, default=256)

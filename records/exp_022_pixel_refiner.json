@@ -1,0 +1,143 @@
+{
+  "experiment": "EXP-022 learned pixel-space crack refiner",
+  "data": {
+    "train_pairs": 1896,
+    "source_disjoint_validation_pairs": 348
+  },
+  "training": {
+    "best_step": 2500,
+    "best_val": 0.04535811051897619,
+    "validation": [
+      {
+        "step": 250,
+        "val_loss": 0.047690031364902685,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.05717164547792796
+      },
+      {
+        "step": 500,
+        "train_loss": 0.09211292862892151,
+        "pixel": 0.08646529912948608,
+        "edge": 0.03765083849430084,
+        "grad_norm": 0.2345624715089798,
+        "lr": 0.00018281152949374516,
+        "val_loss": 0.047188131738154365,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.05667714102343581
+      },
+      {
+        "step": 750,
+        "val_loss": 0.04691141263592517,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.056390204391945364
+      },
+      {
+        "step": 1000,
+        "train_loss": 0.14837497472763062,
+        "pixel": 0.14253434538841248,
+        "edge": 0.03893749788403511,
+        "grad_norm": 0.16675782203674316,
+        "lr": 0.00013781152949374553,
+        "val_loss": 0.04667543193817824,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.056183945045046424
+      },
+      {
+        "step": 1250,
+        "val_loss": 0.04609621301207734,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.05556052769052571
+      },
+      {
+        "step": 1500,
+        "train_loss": 0.05322960391640663,
+        "pixel": 0.048426978290081024,
+        "edge": 0.03201751038432121,
+        "grad_norm": 0.0778910219669342,
+        "lr": 8.218847050625553e-05,
+        "val_loss": 0.04591262571770569,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.0553758408146343
+      },
+      {
+        "step": 1750,
+        "val_loss": 0.04545812426541729,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.05480952449571127
+      },
+      {
+        "step": 2000,
+        "train_loss": 0.0561554953455925,
+        "pixel": 0.05140549689531326,
+        "edge": 0.03166665881872177,
+        "grad_norm": 0.07163523882627487,
+        "lr": 3.718847050625536e-05,
+        "val_loss": 0.04546284138214314,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.054851052447639666
+      },
+      {
+        "step": 2250,
+        "val_loss": 0.04537879735573955,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.05477022816394937
+      },
+      {
+        "step": 2500,
+        "train_loss": 0.04053334519267082,
+        "pixel": 0.036907777190208435,
+        "edge": 0.02417045459151268,
+        "grad_norm": 0.052685368806123734,
+        "lr": 2e-05,
+        "val_loss": 0.04535811051897619,
+        "baseline_hole_mae": 0.05962655432094103,
+        "refined_hole_mae": 0.05473067461587917
+      }
+    ],
+    "train_seconds": 127.8309518649985,
+    "params": 626979
+  },
+  "fixed_exp014_generation_eval": {
+    "experiment": "EXP-022 learned pixel-space crack refiner",
+    "best_training_step": 2500,
+    "n_eval": 256,
+    "raw": {
+      "n": 256,
+      "lapvar_median": 0.9514928481158087,
+      "lapvar_p20": 0.41227452895220584,
+      "lapvar_p90": 17.526851878446692,
+      "contrast_median": 38.878448486328125,
+      "contrast_retention": 0.4819123382395775,
+      "mask_iou_median": 0.4555781509775842,
+      "ssim_bg_median": 0.9999898076057434,
+      "lpips_to_bg_median": 0.48398345708847046,
+      "lpips_gate_pass": 0.71484375,
+      "full_kid_mean": 0.06391457468271255,
+      "full_kid_std": 0.006066273897886276,
+      "full_fid": 134.9798583984375,
+      "crack_crop_kid_mean": 0.05984664335846901,
+      "crack_crop_kid_std": 0.005583352409303188,
+      "crack_crop_fid": 133.1175994873047
+    },
+    "refined": {
+      "n": 256,
+      "lapvar_median": 1.1323292451746325,
+      "lapvar_p20": 0.4933660768995098,
+      "lapvar_p90": 17.403200875076593,
+      "contrast_median": 40.386810302734375,
+      "contrast_retention": 0.5006090249170629,
+      "mask_iou_median": 0.45030605036657406,
+      "ssim_bg_median": 0.9999898076057434,
+      "lpips_to_bg_median": 0.4954032897949219,
+      "lpips_gate_pass": 0.7265625,
+      "full_kid_mean": 0.06442327797412872,
+      "full_kid_std": 0.005698719061911106,
+      "full_fid": 135.034912109375,
+      "crack_crop_kid_mean": 0.06109197810292244,
+      "crack_crop_kid_std": 0.005077627953141928,
+      "crack_crop_fid": 135.26284790039062
+    },
+    "checkpoint": "/home/ahmed/projects/diffRes/experiments/EXP_022_pixel_crack_refiner/refiner_best.pt",
+    "grid": "/home/ahmed/projects/diffRes/experiments/EXP_022_pixel_crack_refiner/refiner_eval_grid.png"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "raw_real": {
+    "p05": 1.3818077177159926,
+    "p20": 4.973775850183824,
+    "median": 9.832247146905637,
+    "p99": 48.854859872855386
+  },
+  "roundtrip_real": {
+    "p05": 0.8093337593826593,
+    "p20": 2.5468677236519603,
+    "median": 5.9183648801317394,
+    "p99": 25.491836401845898,
+    "mean": 7.62422762522978
+  },
+  "gen_reference": {
+    "median": 0.697,
+    "mean": 0.7535,
+    "source": "experiments/_smoke/EXP_016_smoke/gate_table.csv"
+  },
+  "roundtrip_median_over_raw_median": 0.6019341043511444,
+  "roundtrip_p20_over_raw_p20": 0.5120592082085549,
+  "x0_clip": 2.625,
+  "frac_latent_over_0p9clip": 0.0006151507404865697,
+  "verdict": "VAE_IS_NOT_THE_CEILING: latent pathway carries most of the real texture (median ratio 0.60); teacher-side sharpening is viable"
+}

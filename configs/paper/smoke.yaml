@@ -1,0 +1,53 @@
+# Smoke profile: the full protocol at toy scale, to verify every code path end to end.
+# Runs all three phases (no human gates) in roughly 30-60 minutes on an 8 GB laptop GPU.
+#   python -m paper.run all --config configs/paper/smoke.yaml
+inherit: full.yaml
+
+work_dir: experiments/paper_smoke
+manifests_dir: data/manifests/paper_smoke
+all_phases: ["1", "2", "3"]
+run_quality_in_all: true
+
+splits: {replicates: 2, n_levels: [10, 25], primary_n: 25, val_size: 10}
+
+generator:
+  workers: 1
+  n_masks: 64
+  teacher_iters: 30
+  teacher_batch: 8
+  n_bg: 1
+  student_pairs: 64
+  student_val_pairs: 16
+  student_eval_n: 16
+  student_iters: 30
+  student_batch: 8
+  student_val_every: 10
+  base_steps: 60
+  base_batch: 8
+  variants:
+    ours_bg2k: {base: ccic, backgrounds: {n_ccic: 80, crops_per_image: 3}}
+
+ccic_pretrain: {epochs: 1, max_train: 128, max_val: 64}
+
+pools:
+  n: 24
+  raw_n: 40
+  defs:
+    ours_big: {n: 60, raw_n: 60}
+    cutpaste: {raw_n: 24}
+    poisson: {raw_n: 24}
+    bgneg: {raw_n: 24}
+
+seg:
+  seeds: [0, 1]
+  sweep_seeds: [0]
+  epochs: 2
+  samples_per_epoch: 32
+  workers: 1
+  eval_batch: 16
+
+adv: {iters: 12, batch: 4, r1_every: 2}
+
+sd: {model: hf-internal-testing/tiny-stable-diffusion-torch, tiny_inpaint: true, res: 128, train_steps: 4, batch: 1, steps: 4, gen_batch: 2}
+
+stats: {bootstrap: 200}

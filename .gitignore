@@ -29,5 +29,7 @@ experiments/**
 *.pth
 *.ckpt
 *.safetensors
+*.onnx
+exports/
 .cache/
 wandb/

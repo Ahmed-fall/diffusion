@@ -1,0 +1,10 @@
+{
+  "steps": 20,
+  "n": 32,
+  "base_ldm_lapvar_median": 0.5184825224034926,
+  "base_ldm_lapvar_mean": 1.0563239191092695,
+  "base_ldm_lapvar_p90": 3.6731266874425557,
+  "roundtrip_real_median": 5.9183648801317394,
+  "generated_teacher_reference": 0.697,
+  "ratio_base_over_gen": 0.7438773635631171
+}

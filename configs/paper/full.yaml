@@ -1,0 +1,183 @@
+# Full paper protocol (workstation). Matches records/preregistration.md.
+#   python -m paper.run all   --config configs/paper/full.yaml     # Phase 0 + Phase 1, stops at G1
+#   python -m paper.run phase --config configs/paper/full.yaml --phase 2   # after the G1 decision
+#   python -m paper.run phase --config configs/paper/full.yaml --phase 3   # after the G2 decision
+# Symbolic arm values: n_levels all|primary|low, seeds all|sweep, epochs "<k>x".
+
+work_dir: experiments/paper
+manifests_dir: data/manifests/paper
+all_phases: ["1"]
+
+splits:
+  replicates: 5              # disjoint label subsets, each with its own retrained generator
+  n_levels: [10, 25, 50, 100, 250]
+  primary_n: 50
+  val_size: 50               # primary validation set per replicate (<= 50 labelled images)
+  seed: 2026
+
+backgrounds:
+  n_ccic: 50                 # CCIC negatives (image-level labels)
+  crops_per_image: 1         # crack-free windows cut from each labelled CRACK500 image
+
+cross_datasets: [cfd, cracktree200, ael, gaps384, deepcrack]
+
+generator:
+  workers: 2                 # generator chains trained at once (24 GB GPU: 2-3)
+  seed: 42
+  n_masks: 512
+  teacher_iters: 4000        # EXP-014 recipe
+  teacher_batch: 64
+  n_bg: 4
+  student_pairs: 4096        # EXP-015 recipe
+  student_val_pairs: 256
+  student_eval_n: 256
+  student_iters: 5000
+  student_batch: 64
+  student_val_every: 250
+  base_steps: 15000          # 'noccic' base LDM (EXP-003 recipe)
+  base_batch: 32
+  variants:
+    ours: {base: ccic}
+    noccic: {base: noccic}
+    ours_bg2k: {base: ccic, backgrounds: {n_ccic: 1500, crops_per_image: 8}}
+
+ccic_pretrain: {epochs: 5, lr: 3.0e-4, seed: 0}
+
+pools:
+  n: 500                     # synthetic pairs per pool (as in the earlier shootout)
+  raw_n: 1500                # generated before selection (gates keep a subset)
+  seed: 7
+  defs:
+    # phase 1
+    ours:           {source: student, gen: ours}
+    ours_big:       {source: student, gen: ours, n: 5000, raw_n: 5000}
+    noccic:         {source: student, gen: noccic}
+    cutpaste:       {source: control, kind: cutpaste, raw_n: 500}
+    poisson:        {source: control, kind: poisson, raw_n: 500}
+    bgneg:          {source: control, kind: bgneg, raw_n: 500}
+    # phase 2 (fixes for the diagnosed failures)
+    ours_lapvar:    {source: student, gen: ours, select: lapvar_band}            # legacy sharpness gate
+    ours_relabel:   {source: student, gen: ours, label: relabel}                 # 2.1 label from pixels
+    ours_soft:      {source: student, gen: ours, label: soft}                    # 2.1 soft labels
+    ours_aligndrop: {source: student, gen: ours, select: align_drop, drop_frac: 0.3}
+    ours_utility:   {source: student, gen: ours, select: utility_drop, drop_frac: 0.3,
+                     scorer_arm: real_strong, scorer_model: resnet18_unet, scorer_seed: 0}   # 2.3
+    ours_notex:     {source: student, gen: ours, texture: false}                 # no unsharp/grain post-pass
+    adv:            {source: student, gen: ours, student: adv, texture: false}   # 2.2 adversarial student
+    adv_relabel:    {source: student, gen: ours, student: adv, texture: false, label: relabel}
+    ours_bg2k:      {source: student, gen: ours_bg2k}                            # 2.4 >2k backgrounds
+    ours_lite:      {source: student, gen: ours, decoder: taesd_lite}            # edge decoder (TOST)
+    # phase 3
+    sd:             {source: sd, gen: ours}
+
+seg:
+  models: [resnet18_unet, mobilenetv3_unet]
+  seeds: [0, 1, 2, 3, 4]
+  sweep_seeds: [0, 1, 2]
+  epochs: 25
+  samples_per_epoch: 200
+  syn_ratio: 0.5
+  workers: 4                 # parallel training processes (24 GB GPU: 4-6)
+
+adv:
+  iters: 3000
+  batch: 16
+  lr: 1.0e-4
+  lr_d: 2.0e-4
+  w_reg: 1.0                 # regression to the 20-step teacher target (latent Huber)
+  w_adv: 0.05                # hinge GAN loss on crack crops vs the N real crack crops
+  w_out: 1.0                 # keep pixels inside the hole but away from the thin mask unchanged (2.1)
+  r1: 1.0
+  r1_every: 4
+  crop: 64
+
+sd:
+  model: stable-diffusion-v1-5/stable-diffusion-inpainting
+  res: 512
+  train_steps: 1000
+  batch: 2
+  lr: 1.0e-4
+  rank: 8
+  steps: 30
+  guidance: 4.0
+  prompt: "a close-up photo of a thin dark crack in pavement"
+  gen_batch: 4
+
+stats: {bootstrap: 10000}
+
+phases:
+  "1":
+    arms:
+      - {arm: real, strong: false}
+      - {arm: real_strong, save_ckpt_seeds: [0]}
+      - {arm: ours_strong, pool: ours}
+      - {arm: cutpaste_strong, pool: cutpaste}
+      - {arm: poisson_strong, pool: poisson}
+      - {arm: bgneg_strong, pool: bgneg}
+      - {arm: ccicenc_strong, encoder: ccic}
+      - {arm: noccic_strong, pool: noccic, n_levels: primary}
+      - {arm: ours_ccicenc_strong, pool: ours, encoder: ccic, n_levels: primary}
+      - {arm: real_strong_ep4x, epochs: 4x, n_levels: primary, seeds: sweep}
+      - {arm: ours_strong_ep4x, pool: ours, epochs: 4x, n_levels: primary, seeds: sweep}
+      - {arm: ours_strong_r25, pool: ours, syn_ratio: 0.25, n_levels: primary, seeds: sweep}
+      - {arm: ours_strong_r75, pool: ours, syn_ratio: 0.75, n_levels: primary, seeds: sweep}
+      - {arm: ours_big_strong, pool: ours_big, n_levels: primary, seeds: sweep}
+    comparisons:
+      - {name: H1_crack500, family: primary, a: ours_strong, b: best_control, metric: crack500_test.dice,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: H2_cross_cfd, family: primary, a: ours_strong, b: best_control, metric: cfd.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: H2_cross_cracktree200, family: primary, a: ours_strong, b: best_control, metric: cracktree200.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: H2_cross_ael, family: primary, a: ours_strong, b: best_control, metric: ael.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: H2_cross_gaps384, family: primary, a: ours_strong, b: best_control, metric: gaps384.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: H2_cross_deepcrack, family: primary, a: ours_strong, b: best_control, metric: deepcrack.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: S1_vs_strong_aug, a: ours_strong, b: real_strong}
+      - {name: S2_value_of_ccic_cracks, a: ours_strong, b: noccic_strong, n_levels: primary}
+      - {name: S3_generator_on_top_of_ccic_encoder, a: ours_ccicenc_strong, b: ccicenc_strong, n_levels: primary}
+      - {name: S4_longer_training, a: ours_strong_ep4x, b: real_strong_ep4x, n_levels: primary}
+      - {name: S5_ratio25_vs_50, a: ours_strong_r25, b: ours_strong, n_levels: primary}
+      - {name: S5_ratio75_vs_50, a: ours_strong_r75, b: ours_strong, n_levels: primary}
+      - {name: S6_pool5000_vs_500, a: ours_big_strong, b: ours_strong, n_levels: primary}
+    gate: {name: G1, comparisons: ["H1_*", "H2_*"], min_delta: 0.01, alpha: 0.05, max_n: 50}
+
+  "2":
+    arms:
+      - {arm: real_strong, n_levels: low, save_ckpt_seeds: [0]}
+      - {arm: ours_strong, pool: ours, n_levels: low}
+      - {arm: ours_lapvar_strong, pool: ours_lapvar, n_levels: low}
+      - {arm: ours_relabel_strong, pool: ours_relabel, n_levels: low}
+      - {arm: ours_soft_strong, pool: ours_soft, n_levels: low}
+      - {arm: ours_aligndrop_strong, pool: ours_aligndrop, n_levels: low}
+      - {arm: ours_utility_strong, pool: ours_utility, n_levels: low}
+      - {arm: ours_notex_strong, pool: ours_notex, n_levels: low}
+      - {arm: adv_strong, pool: adv, n_levels: low}
+      - {arm: adv_relabel_strong, pool: adv_relabel, n_levels: low}
+      - {arm: ours_bg2k_strong, pool: ours_bg2k, n_levels: low}
+      - {arm: ours_lite_strong, pool: ours_lite, n_levels: primary}
+    comparisons:
+      - {name: F_lapvar_gate, family: fixes, a: ours_lapvar_strong, b: ours_strong}
+      - {name: F_relabel, family: fixes, a: ours_relabel_strong, b: ours_strong}
+      - {name: F_soft_labels, family: fixes, a: ours_soft_strong, b: ours_strong}
+      - {name: F_align_drop, family: fixes, a: ours_aligndrop_strong, b: ours_strong}
+      - {name: F_utility_gate, family: fixes, a: ours_utility_strong, b: ours_strong}
+      - {name: F_no_texture_pass, family: fixes, a: ours_notex_strong, b: ours_strong}
+      - {name: F_adversarial_student, family: fixes, a: adv_strong, b: ours_notex_strong}
+      - {name: F_adversarial_plus_relabel, family: fixes, a: adv_relabel_strong, b: ours_strong}
+      - {name: F_backgrounds_2k, family: fixes, a: ours_bg2k_strong, b: ours_strong}
+      - {name: E_taesd_lite_equivalence, family: equivalence, type: equivalence, margin: 0.005,
+         a: ours_lite_strong, b: ours_strong, n_levels: primary}
+    gate: {name: G2, comparisons: ["F_*"], min_delta: 0.0, alpha: 0.05}
+
+  "3":
+    # After G2, point the 'final' pool at the selected configuration (e.g. copy the adv_relabel def).
+    arms:
+      - {arm: real_strong, n_levels: low}
+      - {arm: ours_strong, pool: ours, n_levels: low}
+      - {arm: sd_strong, pool: sd, n_levels: low}
+    comparisons:
+      - {name: B_ours_vs_sd, family: baseline, a: ours_strong, b: sd_strong}
+      - {name: B_sd_vs_strong_aug, family: baseline, a: sd_strong, b: real_strong}

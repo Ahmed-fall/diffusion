@@ -1,0 +1,67 @@
+# Day-1 Scout profile (workstation, ~1-2 GPU-hours):
+# Runs 1 dedicated pilot replicate (seed 9001, NOT Replicate 0 of full.yaml) and evaluates
+# CRACK500 on val_holdout (~290 photo-disjoint official-val images), keeping crack500_test
+# completely untouched until records/preregistration.md is locked after the scout fork decision.
+#
+# All 5 synthetic/control pools enforce an exact 50/50 CCIC/CRACK500 background mix across
+# N in {10, 25, 50}, neutralizing the background-ratio confound between bgneg and ours.
+#
+#   python -m paper.run all --config configs/paper/scout.yaml
+inherit: full.yaml
+
+work_dir: experiments/paper_scout
+manifests_dir: data/manifests/paper_scout
+all_phases: ["scout"]
+
+splits:
+  replicates: 1
+  n_levels: [10, 25, 50]
+  primary_n: 50
+  val_size: 50
+  seed: 9001
+
+backgrounds:
+  n_ccic: 50
+  crops_per_image: 2          # ensures enough CRACK500 asphalt crops even at N=10
+
+pools:
+  n: 500
+  raw_n: 500
+  bg_ccic_frac: 0.5           # exact 50% CCIC / 50% CRACK500 in every pool at every N
+
+seg:
+  primary_eval: val_holdout   # never touches crack500_test during the scout
+  models: [resnet18_unet, mobilenetv3_unet]
+  seeds: [0, 1, 2]
+  epochs: 25
+  samples_per_epoch: 200
+  syn_ratio: 0.5
+  workers: 4
+
+stats: {bootstrap: 2000}
+
+phases:
+  _replace: true
+  scout:
+    arms:
+      - {arm: real_strong}
+      - {arm: bgneg_strong, pool: bgneg}
+      - {arm: cutpaste_strong, pool: cutpaste}
+      - {arm: ours_strong, pool: ours}
+      - {arm: ours_relabel_strong, pool: ours_relabel}
+      - {arm: sd_strong, pool: sd}
+    comparisons:
+      - {name: SC_ours_vs_bgneg_val, family: scout, a: ours_strong, b: bgneg_strong, metric: val_holdout.dice}
+      - {name: SC_relabel_vs_ours_val, family: scout, a: ours_relabel_strong, b: ours_strong, metric: val_holdout.dice}
+      - {name: SC_ours_vs_cutpaste_val, family: scout, a: ours_strong, b: cutpaste_strong, metric: val_holdout.dice}
+      - {name: SC_ours_vs_real_val, family: scout, a: ours_strong, b: real_strong, metric: val_holdout.dice}
+      - {name: SC_bgneg_vs_real_val, family: scout, a: bgneg_strong, b: real_strong, metric: val_holdout.dice}
+      - {name: SC_sd_vs_ours_val, family: scout, a: sd_strong, b: ours_strong, metric: val_holdout.dice}
+      - {name: SC_sd_vs_bgneg_val, family: scout, a: sd_strong, b: bgneg_strong, metric: val_holdout.dice}
+      - {name: SC_ours_vs_bgneg_cfd, family: scout_cross, a: ours_strong, b: bgneg_strong, metric: cfd.f1_tol2}
+      - {name: SC_ours_vs_bgneg_cracktree200, family: scout_cross, a: ours_strong, b: bgneg_strong, metric: cracktree200.f1_tol2}
+      - {name: SC_ours_vs_bgneg_ael, family: scout_cross, a: ours_strong, b: bgneg_strong, metric: ael.f1_tol2}
+      - {name: SC_ours_vs_bgneg_gaps384, family: scout_cross, a: ours_strong, b: bgneg_strong, metric: gaps384.f1_tol2}
+      - {name: SC_ours_vs_bgneg_deepcrack, family: scout_cross, a: ours_strong, b: bgneg_strong, metric: deepcrack.f1_tol2}
+      - {name: SC_sd_vs_ours_deepcrack, family: scout_cross, a: sd_strong, b: ours_strong, metric: deepcrack.f1_tol2}
+      - {name: SC_sd_vs_ours_cfd, family: scout_cross, a: sd_strong, b: ours_strong, metric: cfd.f1_tol2}

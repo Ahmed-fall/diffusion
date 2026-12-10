@@ -33,6 +33,7 @@ def make_dirs():
         "03_spatially_compressed_latent_diffusion_14.7M_22.6ms",
         "04_masked_inpainting_teacher_20steps_16.8ms",
         "05_step_compressed_distilled_student_1.22M_3.3ms",
+        "06_quality_gated_final_dataset/sample_individual_accepted_images",
     ]
     for sd in subdirs:
         (OUT / sd).mkdir(parents=True, exist_ok=True)
@@ -107,9 +108,49 @@ def copy_existing_galleries():
         OUT / "03_spatially_compressed_latent_diffusion_14.7M_22.6ms/latent_space_20steps_minsnr_sobel_edge.png",
     )
 
-    # Old calibrated teacher/student and rejection-gated photos are replaced
-    # from the current EXP-014/015 artifacts by generate_matched_teacher_vs_student_grids.
-    shutil.rmtree(OUT / "06_quality_gated_final_dataset", ignore_errors=True)
+    # EXP-016 full-run quality-gated dataset. Use only the current full run and
+    # v2 accepted pool; smoke and legacy EXP-008 outputs are intentionally excluded.
+    quality_dir = OUT / "06_quality_gated_final_dataset"
+    accepted_dir = ROOT / "data/synthetic/dsyn_500_accepted_v2"
+    manifest_path = accepted_dir / "dsyn_manifest.csv"
+    gallery_path = EXP / "EXP_016_rejection_gate_geomaug/dsyn_gallery.png"
+    eval_path = EXP / "EXP_016_rejection_gate_geomaug/eval_dsyn.json"
+    gate_path = EXP / "EXP_016_rejection_gate_geomaug/gate_stats.json"
+    for required in (manifest_path, gallery_path):
+        if not required.is_file():
+            raise FileNotFoundError(f"required EXP-016 report artifact missing: {required}")
+
+    manifest = pd.read_csv(manifest_path)
+    if "syn_path" not in manifest.columns or len(manifest) != 500:
+        raise ValueError(f"expected 500 accepted images in {manifest_path}; found {len(manifest)}")
+
+    sample_dir = quality_dir / "sample_individual_accepted_images"
+    shutil.rmtree(sample_dir, ignore_errors=True)
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    packaged_paths = []
+    for source_path in manifest["syn_path"]:
+        source = Path(source_path)
+        if not source.is_absolute():
+            source = ROOT / source
+        if not source.is_file() or source.parent.resolve() != accepted_dir.resolve():
+            raise FileNotFoundError(f"invalid or missing accepted EXP-016 image: {source}")
+        destination = sample_dir / source.name
+        shutil.copy2(source, destination)
+        packaged_paths.append(f"sample_individual_accepted_images/{source.name}")
+
+    shutil.copy2(gallery_path, quality_dir / "gate_accepted_gallery.png")
+    # Keep a portable manifest whose image paths resolve inside the report folder.
+    manifest = manifest.copy()
+    manifest["syn_path"] = packaged_paths
+    manifest.to_csv(quality_dir / "dsyn_manifest.csv", index=False)
+    for source in (eval_path, gate_path):
+        if source.is_file():
+            shutil.copy2(source, quality_dir / source.name)
+            print(f"[copied] {source} -> {(quality_dir / source.name).relative_to(ROOT)}")
+    print(f"[copied] EXP-016 gallery and {len(packaged_paths)} accepted images -> {quality_dir.relative_to(ROOT)}")
+
+    # Old calibrated teacher/student photos are replaced from current EXP-014/015
+    # artifacts by generate_matched_teacher_vs_student_grids.
     old_teacher = OUT / "04_masked_inpainting_teacher_20steps_16.8ms"
     (old_teacher / "teacher_20steps_raw_decoded_without_blending.png").unlink(missing_ok=True)
     old_student = OUT / "05_step_compressed_distilled_student_1.22M_3.3ms"

@@ -1,0 +1,214 @@
+"""Unit tests for the diffRes paper pipeline (runnable via unittest or pytest)."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from paper import benchmark, common, grid, pools, splits, stats
+
+
+class TestCommonAndConfigs(unittest.TestCase):
+    def test_resolve_repo_path_relocates_foreign_prefix(self):
+        foreign = "/scratch/other_user/diffRes/data/manifests/ccic_master_manifest.csv"
+        resolved = common.resolve_repo_path(foreign)
+        self.assertEqual(Path(resolved), (common.ROOT / "data/manifests/ccic_master_manifest.csv").resolve())
+
+    def test_resolve_repo_path_empty_and_nan(self):
+        self.assertEqual(common.resolve_repo_path(""), "")
+        self.assertEqual(common.resolve_repo_path(None), "")
+        self.assertEqual(common.resolve_repo_path(float("nan")), "")
+
+    def test_scout_config_invariants(self):
+        cfg = common.load_config(common.ROOT / "configs/paper/scout.yaml")
+        self.assertEqual(cfg["splits"]["replicates"], 1)
+        self.assertEqual(cfg["splits"]["n_levels"], [10, 25, 50])
+        self.assertNotEqual(cfg["splits"]["seed"], 2026)  # disjoint from full.yaml
+        self.assertEqual(cfg["seg"]["primary_eval"], "val_holdout")
+        arms = grid.phase_arms(cfg, "scout")
+        names = [a["arm"] for a in arms]
+        self.assertEqual(
+            names,
+            ["real_strong", "bgneg_strong", "cutpaste_strong", "ours_strong", "ours_relabel_strong", "sd_strong"],
+        )
+        for a in arms:
+            if a["pool"]:
+                pd_ = grid.pool_def(cfg, a["pool"])
+                self.assertAlmostEqual(pd_["bg_ccic_frac"], 0.5, places=6)
+
+    def test_full_and_smoke_plan_no_error(self):
+        for rel in ("configs/paper/full.yaml", "configs/paper/scout.yaml"):
+            cfg = common.load_config(common.ROOT / rel)
+            with tempfile.TemporaryDirectory() as td:
+                cfg["work_dir"] = td
+                out = benchmark.plan(cfg)
+                self.assertIn("phases", out)
+                self.assertTrue((Path(td) / "plan.json").exists())
+
+
+class TestPools(unittest.TestCase):
+    def test_stratified_bg_sampling_exact_ratio_across_n(self):
+        for n_c5 in (8, 20, 50):
+            bg_df = pd.DataFrame(
+                [{"source": "ccic_negative"} for _ in range(50)]
+                + [{"source": "crack500_nocrack"} for _ in range(n_c5)]
+            )
+            rng = np.random.default_rng(123)
+            idx, frac = pools.sample_bg_indices(bg_df, 500, rng, ccic_frac=0.5)
+            self.assertEqual(len(idx), 500)
+            self.assertAlmostEqual(frac, 0.5, places=6)
+            ccic_count = int((bg_df["source"].to_numpy()[idx] == "ccic_negative").sum())
+            self.assertEqual(ccic_count, 250)
+
+    def test_resolve_indices_modes(self):
+        m = 20
+        z = {
+            "imgs": np.zeros((m, 4, 4, 3), np.uint8),
+            "lapvar": np.linspace(1.0, 30.0, m, dtype=np.float32),
+            "align_iou": np.linspace(0.1, 0.9, m, dtype=np.float32),
+        }
+        idx_first = pools.resolve_indices({"select": "first", "n": 5}, z)
+        self.assertEqual(idx_first.tolist(), [0, 1, 2, 3, 4])
+
+        idx_lv = pools.resolve_indices({"select": "lapvar_band", "n": 20}, z)
+        self.assertTrue(np.all((z["lapvar"][idx_lv] >= pools.TAU_BLUR) & (z["lapvar"][idx_lv] <= pools.TAU_UPPER)))
+
+        idx_al = pools.resolve_indices({"select": "align_drop", "drop_frac": 0.3, "n": 20}, z)
+        self.assertEqual(len(idx_al), 14)
+        self.assertTrue(np.all(z["align_iou"][idx_al] > np.quantile(z["align_iou"], 0.3)))
+
+        with tempfile.TemporaryDirectory() as td:
+            sfp = Path(td) / "scores.npy"
+            sc = np.arange(m, dtype=np.float32)
+            np.save(sfp, sc)
+            idx_u = pools.resolve_indices({"select": "utility_drop", "score_file": str(sfp), "drop_frac": 0.25, "n": 10}, z)
+            self.assertEqual(len(idx_u), 10)
+            self.assertTrue(np.all(sc[idx_u] > np.quantile(sc, 0.25)))
+
+    def test_relabel_from_pixels_detects_dark_crack(self):
+        bg = np.full((64, 64, 3), 200, np.uint8)
+        gen = bg.copy()
+        hole = np.zeros((64, 64), np.float32)
+        hole[16:48, 20:44] = 1.0
+        gen[20:44, 30:35] = 70  # clear dark crack stripe inside hole
+        rl, soft = pools.relabel_from_pixels(gen, bg, hole)
+        self.assertGreater(rl[20:44, 30:35].mean(), 0.7)
+        self.assertEqual(int(rl[hole < 0.5].sum()), 0)
+        self.assertEqual(int(soft[hole < 0.5].sum()), 0)
+
+
+class TestStats(unittest.TestCase):
+    def test_holm_correction(self):
+        adj = stats.holm([0.01, 0.04, 0.03, 0.20])
+        np.testing.assert_allclose(adj, [0.04, 0.09, 0.09, 0.20], atol=1e-9)
+
+    def test_best_control_uses_val_dice_not_test(self):
+        df = pd.DataFrame([
+            dict(arm="ctrl_a", n=50, model="m", val_dice=0.80, **{"crack500_test.dice": 0.60}),
+            dict(arm="ctrl_b", n=50, model="m", val_dice=0.70, **{"crack500_test.dice": 0.90}),
+        ])
+        self.assertEqual(stats.best_control(df, ["ctrl_a", "ctrl_b"], 50, "m"), "ctrl_a")
+
+    def test_compare_superiority_and_tost(self):
+        rows = []
+        for r in range(5):
+            for s in range(3):
+                b_val = 0.68 + 0.005 * r + 0.001 * s
+                rows.append(dict(arm="real_strong", rep=r, n=50, model="m", seed=s, val_dice=b_val, **{"crack500_test.dice": b_val}))
+                rows.append(dict(arm="ours_strong", rep=r, n=50, model="m", seed=s, val_dice=b_val + 0.02, **{"crack500_test.dice": b_val + 0.02 + 0.0005 * (r - 2)}))
+                rows.append(dict(arm="ours_lite", rep=r, n=50, model="m", seed=s, val_dice=b_val + 0.02, **{"crack500_test.dice": b_val + 0.02 + 0.0002 * (r - 2)}))
+        df = pd.DataFrame(rows)
+        sup = stats.compare(df, dict(name="H1", family="primary", a="ours_strong", b="real_strong"), B=500)
+        self.assertEqual(len(sup), 1)
+        self.assertGreater(sup[0]["delta"], 0.015)
+        self.assertLess(sup[0]["p"], 0.01)
+
+        eq = stats.compare(df, dict(name="E1", family="eq", type="equivalence", margin=0.005, a="ours_lite", b="ours_strong"), B=500)
+        self.assertEqual(len(eq), 1)
+        self.assertLess(eq[0]["p_tost"], 0.05)
+
+    def test_gate_max_n_and_fnmatch(self):
+        cfg = {
+            "seg": {"primary_eval": "crack500_test"},
+            "phases": {"1": {"gate": {"name": "G1", "comparisons": ["H1_*", "H2_*"], "min_delta": 0.01, "alpha": 0.05, "max_n": 50}}},
+        }
+        res_fail = pd.DataFrame([
+            dict(comparison="H1_c5", b="real_strong", n=100, model="m", metric="crack500_test.dice", delta=0.02, p_holm=0.01),
+            dict(comparison="S1_sec", b="real_strong", n=25, model="m", metric="crack500_test.dice", delta=0.02, p_holm=0.01),
+        ])
+        self.assertEqual(stats.evaluate_gate(cfg, "1", res_fail)["verdict"], "NOT MET")
+
+        res_pass = pd.DataFrame([
+            dict(comparison="H1_c5", b="real_strong", n=25, model="m", metric="crack500_test.dice", delta=0.015, p_holm=0.02),
+        ])
+        self.assertEqual(stats.evaluate_gate(cfg, "1", res_pass)["verdict"], "PASS")
+
+
+class TestSplitsDisjointness(unittest.TestCase):
+    def test_scout_splits_and_val_holdout(self):
+        if not (common.CRACK500 / "train/images").exists():
+            self.skipTest("CRACK500 not present")
+        with tempfile.TemporaryDirectory() as td:
+            cfg = common.load_config(common.ROOT / "configs/paper/scout.yaml")
+            cfg["manifests_dir"] = str(Path(td) / "manifests")
+            cfg["work_dir"] = str(Path(td) / "work")
+            summary = splits.build(cfg)
+            self.assertGreater(summary["val_holdout"], 100)
+            md = Path(cfg["manifests_dir"])
+            test = pd.read_csv(md / "test.csv")
+            tr10 = pd.read_csv(md / "rep0/train_N10.csv")
+            tr25 = pd.read_csv(md / "rep0/train_N25.csv")
+            tr50 = pd.read_csv(md / "rep0/train_N50.csv")
+            val = pd.read_csv(md / "rep0/val.csv")
+            vh = pd.read_csv(md / "val_holdout.csv")
+            self.assertTrue(set(tr10["filepath"]) < set(tr25["filepath"]) < set(tr50["filepath"]))
+            self.assertFalse(set(tr50["parent"]) & set(test["parent"]))
+            self.assertFalse(set(val["parent"]) & set(test["parent"]))
+            self.assertFalse(set(vh["parent"]) & set(test["parent"]))
+            self.assertFalse(set(vh["parent"]) & set(val["parent"]))
+            self.assertFalse(set(vh["parent"]) & set(tr50["parent"]))
+
+
+class TestBootstrapExtractors(unittest.TestCase):
+    def test_unpack_ccic_and_extract_crack500(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("setup_ws", str(common.ROOT / "scripts/setup_workstation.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            # Synthetic CCIC zips matching HF mohammadnajeeb/concrete_crack_images layout
+            z_tr = td / "train.zip"
+            z_te = td / "test.zip"
+            with zipfile.ZipFile(z_tr, "w") as z:
+                z.writestr("train/Negative/00001.jpg", b"img1")
+                z.writestr("train/Positive/00002.jpg", b"img2")
+            with zipfile.ZipFile(z_te, "w") as z:
+                z.writestr("test/Negative/00003.jpg", b"img3")
+                z.writestr("test/Positive/00004.jpg", b"img4")
+            n_neg, n_pos = mod.unpack_ccic_zips([z_tr, z_te], td / "ccic")
+            self.assertEqual((n_neg, n_pos), (2, 2))
+            self.assertTrue((td / "ccic/Negative/00001.jpg").exists())
+            self.assertTrue((td / "ccic/Positive/00004.jpg").exists())
+
+            # Synthetic FPHBN CRACK500 crop zips
+            c5_src = td / "fphbn/CRACK500"
+            c5_src.mkdir(parents=True)
+            for sp in ("train", "val", "test"):
+                with zipfile.ZipFile(c5_src / f"{sp}crop.zip", "w") as z:
+                    z.writestr(f"{sp}crop/20160303_093537_1_1.jpg", b"jpg")
+                    z.writestr(f"{sp}crop/20160303_093537_1_1.png", b"png")
+            counts = mod.extract_crack500_from_fphbn(td / "fphbn", td / "crack500")
+            self.assertEqual(counts, {"train": 1, "val": 1, "test": 1})
+            self.assertTrue((td / "crack500/train/images/20160303_093537_1_1.jpg").exists())
+            self.assertTrue((td / "crack500/test/masks/20160303_093537_1_1.png").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,4 @@
-"""Weeks-3/4 Stage 2, script 11: masked-inpaint LoRA teacher + few-step LCD student.
-
+"""Weeks-3/4 Stage 2, script 11: masked-inpaint LoRA teacher (20-step generator).
 Teacher: 4x32x32 latent UNet2DModel (EXP-003 arch, base frozen) with LoRA
 r=16/alpha=32 on attention and ResNet conv1/conv2/conv_shortcut, plus a
 trainable 5-channel-extended conv_in (4+z_mask+4 clean bg). Training pairs
@@ -15,18 +14,19 @@ Inference uses projected deterministic DDIM: after blending predicted x0 with
 z_inp0 outside the hole, epsilon is re-derived from the current latent before
 the DDIM update.
 
-Optional legacy student: TinyUNet (~1.4M) consistency-distilled in x0-domain LCD style:
-L = smooth_l1_d(f_theta(z_t1,t1), f_theta^-(zhat_t2,t2)), d from --huber_d,
-EMA target f_theta^-, warm Phase A = eps-space distill from frozen teacher.
-It is opt-in via --run_student; do not run it until the teacher passes the
-crack-quality gate and the direct-x0 student plan is ready.
+The one-step student is a separate script: scripts/11g_train_direct_x0_student.py
+distills a direct x0 student from this teacher's 20-step outputs. The legacy
+LCD consistency-distillation path (TeacherEMA eps-x0 swap at t>870, legacy
+TinyUNet 1/2/4-step variants) was deprecated and removed -- its x0 conversion
+is unstable for abar <= 1e-4 and it trained under conditioning recipes that
+were later superseded (see records/decisions.md deprecation blocks).
 
 Eval: 256-synth on pristine crack-free bg + EXP_005 synthetic holes vs
-locked-val positives (KID/FID @128 heavy convention, subset 100/x50) and
-reference @256; ms/img batch-16 e2e latency for teacher-20 and student 1/2/4.
+locked-val positives (KID/FID @128 heavy convention, subset 100/x50) with
+added crack-domain metrics (crack-crop KID @128, contrast retention, Otsu
+mask IoU); ms/img batch-16 e2e latency for teacher-20.
 """
 import argparse
-import copy
 import importlib.util
 import json
 import math
@@ -40,13 +40,31 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
+_hf_hub = Path(os.environ.get("HF_HUB_CACHE", Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "hub"))
+_taesd_snaps = _hf_hub / "models--madebyollin--taesd" / "snapshots"
+if _taesd_snaps.is_dir() and any(_taesd_snaps.iterdir()):
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
 if not torch.cuda.is_available():
     raise SystemExit("CUDA required")
 DEV = os.environ.get("EDGE_DEV", "cuda")
 SEED = int(os.environ.get("EDGE_SEED", "42"))
 
 _HELP = {}
+
+# Default inputs of the original single-subset pipeline. The paper pipeline
+# (paper/generator.py) points these at per-replicate files through env vars.
+DEFAULT_BG_MANIFEST = "data/manifests/background_manifest.csv"
+DEFAULT_MASK_BANK = "experiments/EXP_005_mask_synthesis/synthetic_masks_fp16.npy"
+
+
+def bg_manifest_path():
+    return os.environ.get("DIFFRES_BG_MANIFEST", DEFAULT_BG_MANIFEST)
+
+
+def mask_bank_path():
+    return os.environ.get("DIFFRES_MASK_BANK", DEFAULT_MASK_BANK)
+
+
 COND_VERSION = "clean_bg_hardlatent_x0conv_v1"
 
 
@@ -313,12 +331,15 @@ class CompositeFactory:
                         im2 = im_variant.transpose(Image.FLIP_LEFT_RIGHT) if fl else im_variant
                         bg2 = bgj.transpose(Image.FLIP_LEFT_RIGHT) if fl else bgj
                         h2 = hole[:, ::-1].copy() if fl else hole
-                        I_bgpx = np.asarray(bg2).astype(np.float32) / 127.5 - 1.0
+                        # Records hold uint8 pixels (4x less RAM than float32); the
+                        # [-1,1] conversion happens per chunk in finalize() and is
+                        # bit-identical to converting here.
+                        I_bgpx = np.asarray(bg2, dtype=np.uint8).copy()
                         if j == 0:  # pristine scene: whole content = crack-free bg, hole empty
-                            I_inp = np.asarray(bg2).astype(np.float32) / 127.5 - 1.0
+                            I_inp = I_bgpx
                             I_true, M = I_inp, np.zeros((256, 256), np.float32)
                         else:  # clean background input; supervise crack only under the mask
-                            I_true = np.asarray(im2).astype(np.float32) / 127.5 - 1.0
+                            I_true = np.asarray(im2, dtype=np.uint8).copy()
                             I_inp = I_bgpx
                             M = h2
                         recs.append(dict(basis_id=bi, I_true=I_true, I_inp=I_inp, M=M,
@@ -338,12 +359,21 @@ class CompositeFactory:
         return (torch.cat(z) * self.scaling).to(torch.float16)
 
     @torch.no_grad()
+    def encode_records(self, key, chunk=8):
+        """Encode uint8 record images in the same 8-record chunks encode_tensor uses."""
+        z = []
+        for i in range(0, len(self.recs), chunk):
+            xb = torch.stack([torch.from_numpy(r[key]) for r in self.recs[i:i + chunk]])
+            xb = xb.permute(0, 3, 1, 2).float() / 127.5 - 1.0
+            with torch.autocast("cuda", torch.bfloat16):
+                zb = self.vae.encode(xb.contiguous().to(self.device)).latents
+            z.append(zb.float().cpu())
+        return (torch.cat(z) * self.scaling).to(torch.float16)
+
+    @torch.no_grad()
     def finalize(self, hard_mask_thr=0.5):
-        xt = torch.stack([torch.from_numpy(r["I_true"]) for r in self.recs]).permute(0, 3, 1, 2).contiguous()
-        xi = torch.stack([torch.from_numpy(r["I_inp"]) for r in self.recs]).permute(0, 3, 1, 2).contiguous()
-        zt = self.encode_tensor(xt)
-        zi = self.encode_tensor(xi)
-        del xt, xi
+        zt = self.encode_records("I_true")
+        zi = self.encode_records("I_inp")
         gc_cuda()
         M = torch.stack([torch.from_numpy(r["M"]) for r in self.recs])[:, None]
         m_lat_soft = F.interpolate(M, size=(32, 32), mode="area")
@@ -411,13 +441,31 @@ def teacher_train(args, T, abar, teacher, out_dir):
                 x0_weight.sum() * x0_err.shape[1]
             ).clamp_min(1.0)
             loss = loss_eps + args.x0_hole_weight * loss_x0
+            if args.texture_weight > 0:
+                # Laplacian matching: penalize missing high-frequency latent
+                # structure inside the hole (conditional-mean smoothing).
+                k = z0_pred.new_zeros(1, 1, 3, 3)
+                k[0, 0, 0, 1] = 1.0
+                k[0, 0, 2, 1] = 1.0
+                k[0, 0, 1, 0] = 1.0
+                k[0, 0, 1, 2] = 1.0
+                k[0, 0, 1, 1] = -4.0
+                lap_pred = F.conv2d(z0_pred, k.expand(4, 1, 3, 3), padding=1, groups=4)
+                lap_star = F.conv2d(z0_star, k.expand(4, 1, 3, 3), padding=1, groups=4)
+                ref_mag = (lap_star.abs() * x0_weight).sum() / x0_weight.sum().clamp_min(1.0)
+                lap_err = (lap_pred - lap_star).abs()
+                loss_lap = (lap_err * x0_weight).sum() / (
+                    x0_weight.sum() * lap_err.shape[1]
+                ).clamp_min(1.0) / ref_mag.clamp_min(1e-6)
+                loss = loss + args.texture_weight * loss_lap
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(ps, 1.0)
         opt.step()
         if it % 100 == 0 or it == 1:
+            tail = (f" lap {loss_lap.item():.4f}" if args.texture_weight > 0 else "")
             print(f"[teacher] it {it}/{args.teacher_iters} eps {loss_eps.item():.4f} "
-                  f"x0_hole {loss_x0.item():.4f} total {loss.item():.4f} |gn| {gn:.2f}", flush=True)
+                  f"x0_hole {loss_x0.item():.4f} total {loss.item():.4f}{tail} |gn| {gn:.2f}", flush=True)
     torch.save(dict(unet_state=teacher.state_dict(), x0_clip=teacher.x0_clip,
                     args=vars(args), kind="inpaint_teacher_lora",
                     cond=args.cond_version),
@@ -442,6 +490,7 @@ def ts_grid_teacher(steps, dev):
 
 
 def ts_grid_student(steps, dev):
+    """Legacy 1-step helper retained for external tooling; identical leading grid."""
     return ts_grid(steps, dev)
 
 
@@ -483,7 +532,7 @@ def decode_basis(vae, z, scaling, chunk=16):
 @torch.no_grad()
 def build_eval_bg_latents(vae, scaling, n, dev):
     """Pristine bg latents + uint8 images from the background pool manifest."""
-    bg = pd.read_csv("data/manifests/background_manifest.csv")
+    bg = pd.read_csv(bg_manifest_path())
     fps = bg["filepath"].tolist()
     n_bg_imgs = []
     for i in range(n):
@@ -505,7 +554,7 @@ def build_eval_bg_latents(vae, scaling, n, dev):
 
 
 def build_eval_holes(n):
-    masks = np.load("experiments/EXP_005_mask_synthesis/synthetic_masks_fp16.npy").astype(np.float32)
+    masks = np.load(mask_bank_path()).astype(np.float32)
     idx = np.random.RandomState(SEED + 5).choice(len(masks), min(n, len(masks)), replace=False)
     hs = [make_hole(masks[k], dilate_px=6, feather=4.0) for k in idx]
     ml = F.interpolate(torch.from_numpy(np.stack(hs))[:, None], size=(32, 32), mode="area")
@@ -620,86 +669,6 @@ class StudentEMA:
     def swap_out(self, student):
         for b, p in zip(self.backup, student.parameters()):
             p.copy_(b)
-
-
-@torch.no_grad()
-def model_eps(mdl, cond, t_ids):
-    with torch.autocast("cuda", torch.bfloat16):
-        return mdl(cond, t_ids).float()
-
-
-def model_eps_train(mdl, cond, t_ids):
-    """Grad-enabled forward (for student updates)."""
-    with torch.autocast("cuda", torch.bfloat16):
-        return mdl(cond, t_ids).float()
-
-
-def distill(args, teacher, abar, out_dir, T):
-    student = TinyUNet().to(DEV)
-    n_p = sum(p.numel() for p in student.parameters())
-    print(f"[student] {n_p/1e6:.3f}M params", flush=True)
-    opt = torch.optim.AdamW(student.parameters(), lr=args.lr_d, weight_decay=1e-2)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt, T_max=max(1, args.distill_iters - args.warm_iters), eta_min=2e-5)
-    teacher.eval()
-    g = torch.Generator().manual_seed(SEED)
-    # ---- phase A: eps-space warm distill
-    for it in range(1, args.warm_iters + 1):
-        B = build_batch(T, abar, DEV, args.batch, g_cpu=g)
-        with torch.no_grad():
-            teps = model_eps(teacher, B["cond"], B["t_ids"])
-        seps = model_eps_train(student, B["cond"], B["t_ids"])
-        loss = F.mse_loss(seps, teps)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-        opt.step()
-        if it % 100 == 0:
-            print(f"[student A] {it} eps-mse {loss.item():.4f}", flush=True)
-    # ---- phase B: x0-domain LCD consistency with EMA target
-    ema = StudentEMA(student)
-    ts_anchor = ts_grid_student(args.n_anchor, DEV)
-    for it in range(1, args.distill_iters - args.warm_iters + 1):
-        B = build_batch(T, abar, DEV, args.batch, g_cpu=g)
-        j = int(torch.randint(0, args.n_anchor - 1, (1,)).item())
-        t1, t2 = int(ts_anchor[j]), int(ts_anchor[j + 1])
-        ab1, ab2 = abar[t1].view(1, 1, 1, 1), abar[t2].view(1, 1, 1, 1)
-        tb1 = torch.full((B["cond"].shape[0],), t1, device=DEV, dtype=torch.long)
-        tb2 = torch.full((B["cond"].shape[0],), t2, device=DEV, dtype=torch.long)
-        z0_star = B["m_lat"] * B["z0_true"] + (1 - B["m_lat"]) * B["z0_inp"]
-        zcomp1 = ab1.sqrt() * z0_star + (1 - ab1).sqrt() * B["eps"]
-        cond1 = torch.cat([zcomp1, B["m_lat"], B["z0_inp"]], dim=1)
-        with torch.no_grad():
-            teps1 = model_eps(teacher, cond1, tb1)
-            z0_t = x0_of(teps1, cond1[:, :4], ab1)
-            if getattr(teacher, "x0_clip", None) is not None:
-                z0_t = z0_t.clamp(-teacher.x0_clip, teacher.x0_clip)
-            z0_t = B["m_lat"] * z0_t + (1 - B["m_lat"]) * B["z0_inp"]
-            zhat2 = ab2.sqrt() * z0_t + (1 - ab2).sqrt() * B["eps"]
-            cond2 = torch.cat([zhat2, B["m_lat"], B["z0_inp"]], dim=1)
-            ema.swap_in(student)
-            seps2 = model_eps(student, cond2, tb2)
-            ema.swap_out(student)
-            x0_e = x0_of(seps2, cond2[:, :4], ab2)
-        seps1 = model_eps_train(student, cond1, tb1)
-        x0_s = x0_of(seps1, cond1[:, :4], ab1)
-        loss = F.smooth_l1_loss(x0_s, x0_e, beta=args.huber_d)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-        opt.step()
-        sched.step()
-        ema.update(student, it)
-        if it % 200 == 0:
-            print(f"[student B] {it}/{args.distill_iters - args.warm_iters} "
-                  f"huber {loss.item():.5f} t1 {t1} t2 {t2}", flush=True)
-    torch.save(dict(student_state=student.state_dict(), ema_shadow=ema.shadow,
-                    args=vars(args), kind="fewstep_lcd"), out_dir / "ckpt_fewstep.pt")
-    return student, ema
-
-
-def draw_batch(args, abar):  # thin helper retained for external use
-    return build_batch(_T_GLOBAL, abar, DEV, args.batch, g_cpu=_G_GLOBAL)
 
 
 # ---------------------------------------------------------------- evaluate
@@ -874,25 +843,16 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--teacher_ckpt", default="experiments/EXP_003_latent_tiny_ldm/checkpoints/ckpt_step_015000.pt")
     p.add_argument("--out_teacher_dir", default="experiments/EXP_012_masked_inpaint_teacher_x0conv")
-    p.add_argument("--out_student_dir", default="experiments/EXP_013_fewstep_distill_x0conv")
     p.add_argument("--cond_version", default=COND_VERSION,
                    help="checkpoint compatibility tag; use a new value for a new training recipe")
     p.add_argument("--val_csv", default="data/manifests/val_locked_1000_balanced.csv")
     p.add_argument("--scarcity_ccic_csv", default="data/manifests/subset_scarcity_50_pos.csv")
     p.add_argument("--scarcity_c5_csv", default="data/manifests/subset_crack500_scarcity_50.csv")
-    p.add_argument("--bg_manifest", default="data/manifests/background_manifest.csv")
+    p.add_argument("--bg_manifest", default=bg_manifest_path())
     p.add_argument("--skip_teacher", action="store_true")
-    p.add_argument("--skip_distill", action="store_true")
-    p.add_argument("--run_student", action="store_true",
-                   help="run the existing LCD student; teacher quality gate should pass first")
-    p.add_argument("--teacher_only", action="store_true",
-                   help="train/evaluate the teacher without loading or training a student")
     p.add_argument("--skip_eval", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--teacher_iters", type=int, default=4000)
-    p.add_argument("--distill_iters", type=int, default=4200)
-    p.add_argument("--warm_iters", type=int, default=300)
-    p.add_argument("--n_anchor", type=int, default=32)
     p.add_argument("--n_bg", type=int, default=4)
     p.add_argument("--lora_conv_targets", nargs="+",
                    choices=("conv1", "conv2", "conv_shortcut"),
@@ -912,29 +872,44 @@ def main():
                    help="apply direct x0 loss only at timesteps <= this value")
     p.add_argument("--x0_huber", type=float, default=0.1,
                    help="Huber beta for direct x0 hole loss")
+    p.add_argument("--texture_weight", type=float, default=0.0,
+                   help="weight for the in-hole Laplacian-matching x0 loss "
+                        "(EXP-014b texture-aware fine-tune; 0 = legacy eps-only objective)")
+    p.add_argument("--inherit_ckpt", default=None,
+                   help="optional teacher ckpt to fine-tune from (loaded before training; "
+                        "cond tag must match this run's --cond_version)")
     p.add_argument("--lr", type=float, default=2e-4)
-    p.add_argument("--lr_d", type=float, default=4e-4)
     p.add_argument("--batch", type=int, default=32)
-    p.add_argument("--huber_d", type=float, default=0.03)
     p.add_argument("--gen_n", type=int, default=256)
     args = p.parse_args()
-    if args.teacher_only:
-        args.skip_distill = True
-        args.run_student = False
     if args.smoke:
-        args.teacher_iters, args.distill_iters, args.warm_iters, args.gen_n = 20, 40, 10, 16
+        args.teacher_iters, args.gen_n = 20, 16
         args.batch = 8
         args.out_teacher_dir = args.out_teacher_dir + "_smoke"
-        args.out_student_dir = args.out_student_dir + "_smoke"
+
     if not 0.0 <= args.geom_aug_prob <= 1.0:
         raise ValueError("--geom_aug_prob must be between 0 and 1")
+    if args.texture_weight < 0:
+        raise ValueError("--texture_weight must be >= 0")
     if args.geom_aug_scale_long <= 0 or args.geom_aug_scale_short <= 0 or args.geom_aug_dilate_px < 0:
         raise ValueError("geometry augmentation scales must be positive and dilation nonnegative")
     abar = ab1000()
 
-    out_t, out_s = Path(args.out_teacher_dir), Path(args.out_student_dir)
+    inherit_args = None
+    if args.inherit_ckpt:
+        inh_probe = torch.load(args.inherit_ckpt, map_location="cpu", weights_only=False)
+        if inh_probe.get("cond") != args.cond_version:
+            raise RuntimeError(f"--inherit_ckpt cond={inh_probe.get('cond')!r} "
+                               f"!= {args.cond_version!r}")
+        inherit_args = inh_probe.get("args", {})
+        inh_targets = tuple(inherit_args.get("lora_conv_targets", ("conv_shortcut",)))
+        if tuple(args.lora_conv_targets) != inh_targets:
+            print(f"[teacher] --inherit_ckpt forcing lora_conv_targets {inh_targets} "
+                  f"(was {tuple(args.lora_conv_targets)})", flush=True)
+            args.lora_conv_targets = list(inh_targets)
+
+    out_t = Path(args.out_teacher_dir)
     out_t.mkdir(parents=True, exist_ok=True)
-    out_s.mkdir(parents=True, exist_ok=True)
 
     unet, ckpt, vae, latent_size, scaling = _HELP["04b"].build_latent_stack(args.teacher_ckpt, DEV)
     teacher, tot = add_lora(unet, conv_targets=tuple(args.lora_conv_targets))
@@ -944,7 +919,7 @@ def main():
     print(f"[teacher] base {args.teacher_ckpt} | trainable {n_train/1e6:.3f}M", flush=True)
 
     vae.requires_grad_(False)
-    if args.skip_teacher and args.skip_distill:
+    if args.skip_teacher:
         torch.set_grad_enabled(False)
     pos = pd.read_csv(args.scarcity_ccic_csv)
     pos = pos[pos["label"] == 1]
@@ -1005,7 +980,14 @@ def main():
                   out_t / "geometry_aug_grid.png")
 
     ck_tp = out_t / "ckpt_inpaint_teacher.pt"
-    if ck_tp.exists():
+    if args.inherit_ckpt:
+        inh = torch.load(args.inherit_ckpt, map_location="cpu", weights_only=False)
+        teacher.load_state_dict(inh["unet_state"])
+        teacher.x0_clip = float(inh.get("x0_clip", latent_clip))
+        print(f"[teacher] inherited weights from {args.inherit_ckpt} "
+              f"(cond={inh.get('cond')!r}) -> fine-tune {args.teacher_iters} iters", flush=True)
+        teacher_train(args, T, abar, teacher, out_t)
+    elif ck_tp.exists():
         teacher_ck = torch.load(ck_tp, map_location=DEV, weights_only=False)
         if teacher_ck.get("cond") != args.cond_version:
             raise RuntimeError(
@@ -1021,23 +1003,6 @@ def main():
         teacher.x0_clip = latent_clip
         teacher_train(args, T, abar, teacher, out_t)
     teacher.eval()
-
-    student = ema_obj = None
-    ck_st = out_s / "ckpt_fewstep.pt"
-    if args.run_student:
-        if not args.skip_distill:
-            student, ema_obj = distill(args, teacher, abar, out_s, T)
-        elif ck_st.exists():
-            ck = torch.load(ck_st, map_location="cpu", weights_only=False)
-            student = TinyUNet().to(DEV)
-            student.load_state_dict(ck["student_state"])
-            ema_obj = StudentEMA(student)
-            ema_obj.shadow = [s.to(DEV) for s in ck["ema_shadow"]]
-            print("[student] resumed existing ckpt (skip distill)", flush=True)
-        else:
-            raise FileNotFoundError(f"--skip_distill set but student checkpoint not found: {ck_st}")
-    if student is not None:
-        student.eval()
 
     if args.skip_eval:
         print("[11] done (train-only)")
@@ -1080,48 +1045,12 @@ def main():
     res_t["geom_aug_dilate_px"] = args.geom_aug_dilate_px
     res_t["teacher_ckpts"] = str(ck_tp)
     json.dump(res_t, open(out_t / "eval_teacher.json", "w"), indent=2)
-    teacher.cpu()
-    gc_cuda()
-
-    if student is not None:
-        pnames = [n for n, _ in student.named_parameters()]
-        ema_state = {k: v.cpu() for k, v in student.state_dict().items()}
-        ema_state.update(dict(zip(pnames, [s.cpu() for s in ema_obj.shadow])))
-        variants = dict(
-            raw=dict(state={k: v.cpu() for k, v in student.state_dict().items()}),
-            ema=dict(state=ema_state),
-        )
-        student.cpu()
-        gc_cuda()
-        results = {}
-        for name, var in variants.items():
-            sd = var["state"]
-            m = TinyUNet().to(DEV)
-            missing, unexpected = m.load_state_dict(sd, strict=True)
-            for p_m in m.parameters():
-                p_m.requires_grad_(False)
-            for k in (1, 2, 4):
-                print(f"[eval] student {name} ddim-{k}", flush=True)
-                r, _ = evaluate_model(f"student_{name}_d{k}", m, abar, vae, scaling, bg_latents, bg_imgs,
-                                      holes_list, real_pos_128, real_neg_128,
-                                      real_crack_128, real_crack_contrast, args.latent_mask_thr, out_s,
-                                      ts_grid_student(k, DEV), args.gen_n, kid_src)
-                r["backbone"] = f"TinyUNet student LCD ({name})"
-                r["steps"] = k
-                results[f"{name}_{k}"] = r
-                gc_cuda()
-            m.cpu()
-            del m
-            gc_cuda()
-        json.dump(results, open(out_s / "eval_student.json", "w"), indent=2)
-
-    print("[11] done",
-          json.dumps(dict(teacher=res_t, student={f'{n}_{k}': {kk: results[f'{n}_{k}'][kk]
-                     for kk in ("pos_KID_mean_128", "pos_FID_128", "ms_per_img_b16")}
-                     for n in ("raw", "ema") for k in (1, 2, 4)} if student is not None else {}), indent=1))
+    print("[11] done", json.dumps(dict(teacher=res_t), indent=1))
 
 
 def rec01(arr):
+    if arr.dtype == np.uint8:
+        return torch.from_numpy(arr).float().div(255.0).permute(2, 0, 1)
     return torch.clamp(torch.from_numpy(arr), 0, 1).permute(2, 0, 1)
 
 

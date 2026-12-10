@@ -1,29 +1,27 @@
-Hardware,Model Backbone,Steps,Precision,Sec/Img,RAM/VRAM (MB),KID,FID,IC-LPIPS,Gate Acceptance Rate
-RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.1478,161.4,n/a,n/a
-RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.1316,150.2,n/a,n/a
-RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.1177,135.9,n/a,n/a
-RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.1041,124.3,n/a,n/a
-RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.333,4055,0.0911,114.5,n/a,n/a
-RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.0862,110.8,n/a,n/a
-RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,1835,0.1041,124.3,n/a,n/a
-RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,1835,0.0862,110.8,n/a,n/a
-RTX 5060 Laptop,"pixel UNet2DModel 25.3M (MinSNR+Sobel, EXP-002b)",20,bf16,0.331,4055,0.0893,119.0,n/a,n/a
-RTX 5060 Laptop,"pixel UNet2DModel 25.3M (MinSNR+Sobel, EXP-002b)",20,bf16,0.331,1835,0.1205,143.0,n/a,n/a
-RTX 5060 Laptop,pixel EXP-002 heavy,20,bf16,0.332,1835,0.1041,124.3,0.4403,n/a
-RTX 5060 Laptop,pixel EXP-002 heavy,20,bf16,0.332,1835,0.0862,110.8,0.4438,n/a
-RTX 5060 Laptop,pixel EXP-002b heavy,20,bf16,0.331,1835,0.1205,143.0,0.3881,n/a
-RTX 5060 Laptop,latent EXP-003b heavy,20,bf16,n/a,3172,0.1224,151.6,0.4111,n/a
-RTX 5060 Laptop,latent LDM 14.7M + TAESD (EXP-003),20,bf16,n/a,3172,0.1557,181.8,n/a,n/a
-RTX 5060 Laptop,latent LDM 14.7M + TAESD (EXP-003),20,bf16,n/a,3172,0.1362,164.3,n/a,n/a
-RTX 5060 Laptop,latent LDM 14.7M + TAESD (EXP-003),20,bf16,n/a,3172,0.1336,161.6,n/a,n/a
-RTX 5060 Laptop,"latent LDM 14.7M + TAESD (MinSNR+Sobel, EXP-003b)",20,bf16,n/a,3126,0.1271,156.5,n/a,n/a
-RTX 5060 Laptop,"latent LDM 14.7M + TAESD (MinSNR+Sobel, EXP-003b)",20,bf16,n/a,3172,0.1224,151.6,n/a,n/a
-RTX 5060 Laptop,"inpaint teacher LoRA r16a32 (latent, ddim-20)",20,bf16,0.017,970,0.1245,196.6,n/a,n/a
-RTX 5060 Laptop,few-step TinyUNet LCD student (ema_1),1,bf16,0.003,914,0.1957,251.8,n/a,n/a
-RTX 5060 Laptop,few-step TinyUNet LCD student (ema_2),2,bf16,0.003,914,0.2233,259.6,n/a,n/a
-RTX 5060 Laptop,few-step TinyUNet LCD student (ema_4),4,bf16,0.004,914,0.2263,258.1,n/a,n/a
-RTX 5060 Laptop,few-step TinyUNet LCD student (raw_1),1,bf16,0.003,914,0.2014,251.7,n/a,n/a
-RTX 5060 Laptop,few-step TinyUNet LCD student (raw_2),2,bf16,0.003,914,0.2188,255.8,n/a,n/a
-RTX 5060 Laptop,few-step TinyUNet LCD student (raw_4),4,bf16,0.004,914,0.2250,256.2,n/a,n/a
-RTX 5060 Laptop,D_syn unfiltered_first500 (rejection gate),20,bf16,n/a,n/a,0.1300,196.0,n/a,0.0960
-RTX 5060 Laptop,D_syn accepted_all (rejection gate),20,bf16,n/a,n/a,0.2419,290.0,n/a,0.0960
+Hardware,Model Backbone,Steps,Precision,Sec/Img,RAM/VRAM (MB),KID,FID,IC-LPIPS,Crack-Crop KID,Contrast Retention,Mask IoU,Gate Acceptance Rate
+RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.1478,161.4,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.1316,150.2,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.1177,135.9,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.1041,124.3,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.333,4055,0.0911,114.5,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,4055,0.0862,110.8,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,1835,0.1041,124.3,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel UNet2DModel 25.3M (EXP-002),20,bf16,0.332,1835,0.0862,110.8,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,"pixel UNet2DModel 25.3M (MinSNR+Sobel, EXP-002b)",20,bf16,0.331,4055,0.0893,119.0,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,"pixel UNet2DModel 25.3M (MinSNR+Sobel, EXP-002b)",20,bf16,0.331,1835,0.1205,143.0,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel EXP-002 heavy,20,bf16,0.332,1835,0.1041,124.3,0.4403,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel EXP-002 heavy,20,bf16,0.332,1835,0.0862,110.8,0.4438,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,pixel EXP-002b heavy,20,bf16,0.331,1835,0.1205,143.0,0.3881,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,latent EXP-003b heavy,20,bf16,n/a,3172,0.1224,151.6,0.4111,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,latent LDM 14.7M + TAESD (EXP-003),20,bf16,n/a,3172,0.1557,181.8,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,latent LDM 14.7M + TAESD (EXP-003),20,bf16,n/a,3172,0.1362,164.3,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,latent LDM 14.7M + TAESD (EXP-003),20,bf16,n/a,3172,0.1336,161.6,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,"latent LDM 14.7M + TAESD (MinSNR+Sobel, EXP-003b)",20,bf16,n/a,3126,0.1271,156.5,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,"latent LDM 14.7M + TAESD (MinSNR+Sobel, EXP-003b)",20,bf16,n/a,3172,0.1224,151.6,n/a,n/a,n/a,n/a,n/a
+RTX 5060 Laptop,"inpaint teacher hard-mask (EXP-010, ddim-20)",20,bf16,0.017,996,0.0681,139.5,n/a,0.0654,0.3747,0.4241,n/a
+RTX 5060 Laptop,"inpaint teacher geomaug (EXP-014, ddim-20)",20,bf16,0.018,996,0.0638,135.0,n/a,0.0593,0.4819,0.4556,n/a
+RTX 5060 Laptop,"direct-x0 one-step student (EXP-015, EMA)",1,bf16,n/a,0,0.0652,136.7,n/a,0.0610,0.4798,0.4702,n/a
+RTX 5060 Laptop,direct-x0 1-step student RAW (EXP-018),1,bf16,n/a,n/a,0.0642,136.8,n/a,0.0611,0.4779,0.4680,n/a
+RTX 5060 Laptop,direct-x0 1-step student EMA (EXP-018),1,bf16,n/a,n/a,0.0671,136.7,n/a,0.0621,0.4798,0.4702,n/a
+RTX 5060 Laptop,"D_syn unfiltered_first500 (harmonized, EXP-016 gate)",20,bf16,n/a,n/a,0.0715,130.6,n/a,n/a,n/a,n/a,0.3239
+RTX 5060 Laptop,"D_syn accepted_all (harmonized, EXP-016 gate)",20,bf16,n/a,n/a,0.0928,145.6,n/a,n/a,n/a,n/a,0.3239

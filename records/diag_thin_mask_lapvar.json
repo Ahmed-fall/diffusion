@@ -1,0 +1,34 @@
+{
+  "thin5px": {
+    "n_latent_cells": 46,
+    "lapvar_median": 0.2159,
+    "lapvar_mean": 0.2355,
+    "contrast_median": 0.6374,
+    "otsu_iou_median": 0.0948,
+    "roundtrip_p20_ref": 2.5468677236519603
+  },
+  "thin9px": {
+    "n_latent_cells": 97,
+    "lapvar_median": 0.3663,
+    "lapvar_mean": 0.4906,
+    "contrast_median": 15.1857,
+    "otsu_iou_median": 0.2737,
+    "roundtrip_p20_ref": 2.5468677236519603
+  },
+  "thin13px": {
+    "n_latent_cells": 141,
+    "lapvar_median": 0.7788,
+    "lapvar_mean": 0.9148,
+    "contrast_median": 37.8646,
+    "otsu_iou_median": 0.471,
+    "roundtrip_p20_ref": 2.5468677236519603
+  },
+  "raw": {
+    "n_latent_cells": 37,
+    "lapvar_median": 0.208,
+    "lapvar_mean": 0.2369,
+    "contrast_median": 0.7076,
+    "otsu_iou_median": 0.112,
+    "roundtrip_p20_ref": 2.5468677236519603
+  }
+}
