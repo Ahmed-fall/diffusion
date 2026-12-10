@@ -28,8 +28,8 @@ import torch.nn.functional as F
 from sklearn.metrics import average_precision_score
 
 from . import evalsets
-from .common import (load_config, load_script, log, manifests_dir, read_manifest_csv, read_mask_256, read_rgb_256,
-                     set_seed, work_dir, write_json)
+from .common import (amp_dtype, load_config, load_script, log, make_grad_scaler, manifests_dir, read_manifest_csv,
+                     read_mask_256, read_rgb_256, set_seed, work_dir, write_json)
 from .pools import load_pool
 
 DEV = os.environ.get("EDGE_DEV", "cuda")
@@ -98,10 +98,11 @@ def predict(net, X_u8, bs=None):
     bs = bs or int(os.environ.get("PAPER_EVAL_BATCH", 64))
     net.eval()
     mean_d, std_d = MEAN.to(DEV), STD.to(DEV)
+    dt = amp_dtype()
     probs = []
     for i in range(0, len(X_u8), bs):
         xb = X_u8[i:i + bs].to(DEV).permute(0, 3, 1, 2).float() / 255.0
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", dt):
             probs.append(torch.sigmoid(net((xb - mean_d) / std_d).float()).half().cpu())
     return torch.cat(probs)[:, 0]  # [N,256,256] fp16
 
@@ -161,6 +162,8 @@ def train_job(cfg: dict, job: dict) -> dict:
     val_name = f"val_rep{job['rep']}" if job.get("val", "val") == "val" else "val_full"
     vx, vy = eval_set(cfg, val_name)
     eval_every = max(1, epochs // 5)
+    dt = amp_dtype()
+    scaler = make_grad_scaler(dt)
     best_vd, best_thr, best_st = -1.0, 0.5, None
     t0 = time.perf_counter()
     for ep in range(1, epochs + 1):
@@ -178,13 +181,15 @@ def train_job(cfg: dict, job: dict) -> dict:
             xb = bx[i:i + 16].to(DEV).permute(0, 3, 1, 2) / 255.0
             yb = by[i:i + 16].to(DEV)[:, None]
             xb, yb = m28.augment_batch(xb, yb, strong=bool(job.get("strong", False)))
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", dt):
                 lg = net((xb - mean_d) / std_d)
                 loss = F.binary_cross_entropy_with_logits(lg.float(), yb) + m28.dice_loss(lg.float(), yb)
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
         sched.step()
         if ep % eval_every == 0 or ep == epochs:
             P = predict(net, vx)

@@ -48,6 +48,7 @@ if not torch.cuda.is_available():
     raise SystemExit("CUDA required")
 DEV = os.environ.get("EDGE_DEV", "cuda")
 SEED = int(os.environ.get("EDGE_SEED", "42"))
+AMP_DTYPE = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
 
 _HELP = {}
 
@@ -353,7 +354,7 @@ class CompositeFactory:
     def encode_tensor(self, x_pm1, chunk=8):  # (N,3,256,256) [-1,1] -> (N,4,32,32) fp16 cpu
         z = []
         for i in range(0, x_pm1.shape[0], chunk):
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", AMP_DTYPE):
                 zb = self.vae.encode(x_pm1[i:i + chunk].to(self.device)).latents
             z.append(zb.float().cpu())
         return (torch.cat(z) * self.scaling).to(torch.float16)
@@ -365,7 +366,7 @@ class CompositeFactory:
         for i in range(0, len(self.recs), chunk):
             xb = torch.stack([torch.from_numpy(r[key]) for r in self.recs[i:i + chunk]])
             xb = xb.permute(0, 3, 1, 2).float() / 127.5 - 1.0
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", AMP_DTYPE):
                 zb = self.vae.encode(xb.contiguous().to(self.device)).latents
             z.append(zb.float().cpu())
         return (torch.cat(z) * self.scaling).to(torch.float16)
@@ -420,11 +421,14 @@ def teacher_train(args, T, abar, teacher, out_dir):
         {"params": [conv_weight], "weight_decay": 0.0},
         {"params": other_ps, "weight_decay": 1e-2},
     ], lr=args.lr, betas=(0.9, 0.99))
+    scaler = (torch.amp.GradScaler("cuda", enabled=(AMP_DTYPE == torch.float16))
+              if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler")
+              else torch.cuda.amp.GradScaler(enabled=(AMP_DTYPE == torch.float16)))
     g = torch.Generator().manual_seed(SEED)
     teacher.train()
     for it in range(1, args.teacher_iters + 1):
         B = build_batch(T, abar, DEV, args.batch, g_cpu=g)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", AMP_DTYPE):
             eps = teacher(B["cond"], B["t_ids"]).float()
             err = (eps - B["eps"]).square()
             weight = 1.0 + 10.0 * B["m_lat"]
@@ -459,9 +463,11 @@ def teacher_train(args, T, abar, teacher, out_dir):
                 ).clamp_min(1.0) / ref_mag.clamp_min(1e-6)
                 loss = loss + args.texture_weight * loss_lap
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(ps, 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         if it % 100 == 0 or it == 1:
             tail = (f" lap {loss_lap.item():.4f}" if args.texture_weight > 0 else "")
             print(f"[teacher] it {it}/{args.teacher_iters} eps {loss_eps.item():.4f} "
@@ -504,7 +510,7 @@ def sample_inpaint(model, z_inp0, m_lat, abar, ts, seed=SEED + 999):
     for i, t in enumerate(ts):
         tb = torch.full((B,), int(t), device=DEV, dtype=torch.long)
         ab = abar[t].view(1, 1, 1, 1)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", AMP_DTYPE):
             eps = model(torch.cat([z, m_lat, z_inp0], dim=1), tb)
         z0 = (z - (1 - ab).sqrt() * eps.float()) / ab.sqrt()
         if x0_clip is not None:
@@ -523,7 +529,7 @@ def sample_inpaint(model, z_inp0, m_lat, abar, ts, seed=SEED + 999):
 def decode_basis(vae, z, scaling, chunk=16):
     imgs = []
     for i in range(0, z.shape[0], chunk):
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", AMP_DTYPE):
             im = (vae.decode(z[i:i + chunk] / scaling).sample + 1) / 2
         imgs.append(im.clamp(0, 1).float().cpu())
     return torch.cat(imgs)
@@ -546,7 +552,7 @@ def build_eval_bg_latents(vae, scaling, n, dev):
     x = imgs.float() / 127.5 - 1.0
     z = []
     for i in range(0, x.shape[0], 16):
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", AMP_DTYPE):
             zb = vae.encode(x[i:i + 16].to(dev)).latents
         z.append(zb.float().cpu())
     z = (torch.cat(z) * scaling).to(torch.float16)
@@ -815,7 +821,7 @@ def latency_pipe(model, vae, scaling, abar, ts_list, holes_list, bg_latents,
 
     def run():
         z0 = sample_inpaint(model, zinp, ml32, abar, ts_list)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", AMP_DTYPE):
             _ = (vae.decode(z0 / scaling).sample + 1) / 2
 
     for _ in range(warmup):

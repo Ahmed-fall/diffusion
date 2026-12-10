@@ -26,7 +26,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from scipy.ndimage import binary_dilation
 
-from .common import load_script, log, manifests_dir, read_manifest_csv, read_mask_256, read_rgb_256, set_seed, write_json
+from .common import (amp_dtype, load_script, log, make_grad_scaler, manifests_dir, read_manifest_csv, read_mask_256,
+                     read_rgb_256, set_seed, write_json)
 
 DEV = "cuda"
 
@@ -127,6 +128,8 @@ def train_adv(cfg: dict, gen_dir: Path, name: str, rep: int, n: int) -> Path:
     opt_g = torch.optim.Adam(student.parameters(), lr=float(ac["lr"]), betas=(0.0, 0.99))
     opt_d = torch.optim.Adam(D.parameters(), lr=float(ac["lr_d"]), betas=(0.0, 0.99))
     rng = np.random.default_rng(42 + rep)
+    dt = amp_dtype()
+    scaler_g = make_grad_scaler(dt)
     bs, size, iters = int(ac["batch"]), int(ac["crop"]), int(ac["iters"])
     n_pairs = len(pairs["target"])
     hist = []
@@ -144,10 +147,10 @@ def train_adv(cfg: dict, gen_dir: Path, name: str, rep: int, n: int) -> Path:
         bg01 = bg_imgs[torch.from_numpy(bids)].float().to(DEV) / 255.0
 
         t = torch.full((bs,), 999, device=DEV, dtype=torch.long)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", dt):
             pred = student(torch.cat([noise, m_lat, z_bg], 1), t).float()
         z0 = m_lat * pred + (1 - m_lat) * z_bg
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", dt):
             dec = ((vae.decode(z0 / scaling).sample.float() + 1) / 2).clamp(0, 1)
         comp = hole * dec + (1 - hole) * bg01
         fake = crops_at(comp * 2 - 1, [random_center(thin_coords[k], rng) for k in mids], size)
@@ -175,9 +178,11 @@ def train_adv(cfg: dict, gen_dir: Path, name: str, rep: int, n: int) -> Path:
         loss_adv = -D(diff_augment(fake)).mean()
         loss_g = float(ac["w_reg"]) * loss_reg + float(ac["w_out"]) * loss_out + float(ac["w_adv"]) * loss_adv
         opt_g.zero_grad(set_to_none=True)
-        loss_g.backward()
+        scaler_g.scale(loss_g).backward()
+        scaler_g.unscale_(opt_g)
         torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-        opt_g.step()
+        scaler_g.step(opt_g)
+        scaler_g.update()
         ema.update(student, it)
         if it == 1 or it % max(1, iters // 20) == 0 or it == iters:
             rec = dict(it=it, reg=float(loss_reg), out=float(loss_out), adv=float(loss_adv), d=float(loss_d))

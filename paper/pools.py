@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from .common import (ROOT, TAESD_LITE_CCIC_CKPT, TAESD_LITE_LEGACY_CKPT, load_script, log, read_json,
+from .common import (ROOT, TAESD_LITE_CCIC_CKPT, TAESD_LITE_LEGACY_CKPT, amp_dtype, load_script, log, read_json,
                      read_manifest_csv, read_mask_256, read_rgb_256, read_square_256, save_npz_atomic, write_json)
 
 TAU_BLUR = 2.5468677236519603
@@ -172,7 +172,7 @@ def student_raw_pool(gen_dir: Path, out_fp: Path, n_raw: int, seed: int, decoder
         if lite is None:
             dec = m11.decode_basis(vae, z0, float(scaling))
         else:
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", amp_dtype()):
                 dec = ((lite(z0.float()) + 1.0) / 2.0).clamp(0, 1).float().cpu()
         torch.cuda.synchronize()
         t_gen += time.perf_counter() - tg

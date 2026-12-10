@@ -209,6 +209,11 @@ def train(args):
     sqrt_om = (1.0 - ac).sqrt()
     snr = ac / (1.0 - ac)
 
+    amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8) else torch.float16
+    scaler = (torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16 and torch.cuda.is_available()))
+              if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler")
+              else torch.cuda.amp.GradScaler(enabled=(amp_dtype == torch.float16 and torch.cuda.is_available())))
+
     step = start_step
     start = time.time()
     log = open(out_dir / "training_log.jsonl", "a")
@@ -219,7 +224,7 @@ def train(args):
             noise = torch.randn_like(lat)
             t = torch.randint(0, 1000, (lat.shape[0],), device=device).long()
             xt = noise_scheduler.add_noise(lat, noise, t)
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            with torch.autocast(device_type="cuda", dtype=amp_dtype):
                 pred = unet(xt, t, class_labels=lab).sample
             if args.snr_gamma > 0:
                 per = ((pred.float() - noise) ** 2).mean(dim=(1, 2, 3))
@@ -231,16 +236,17 @@ def train(args):
             if args.edge_loss_weight > 0 and edge_targets is not None:
                 x0hat = (xt - sqrt_om[t].view(-1, 1, 1, 1) * pred.float()) \
                         / sqrt_ac[t].view(-1, 1, 1, 1)
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                with torch.autocast(device_type="cuda", dtype=amp_dtype):
                     img_hat = _decode_to_unit(vae, x0hat / scaling, chunk=8)
                 g_hat = _sobel_mag(img_hat.float().mean(dim=1, keepdim=True))
                 edge = (g_hat - e_tgt.to(device).float()).abs().mean(dim=(1, 2, 3))
                 gate = (t.float() < args.edge_t_threshold).float()
                 loss = loss + args.edge_loss_weight * ((gate * edge).sum() / gate.sum().clamp_min(1.0))
             optimizer.zero_grad(set_to_none=True)
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(unet.parameters(), 1.0)
-            optimizer.step(); lr_scheduler.step(); ema.step(unet.parameters())
+            scaler.step(optimizer); scaler.update(); lr_scheduler.step(); ema.step(unet.parameters())
             step += 1
             if step % args.log_every == 0:
                 log.write(json.dumps({"step": step, "loss": round(loss.item(), 5),

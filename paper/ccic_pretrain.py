@@ -16,8 +16,8 @@ import torch
 import torch.nn as nn
 import torchvision as tv
 
-from .common import (CCIC_BASE_SUBSET, CCIC_SCARCITY, CCIC_VAL_LOCKED, load_config, log, read_manifest_csv,
-                     read_rgb_256, set_seed, work_dir, write_json)
+from .common import (CCIC_BASE_SUBSET, CCIC_SCARCITY, CCIC_VAL_LOCKED, amp_dtype, load_config, log,
+                     make_grad_scaler, read_manifest_csv, read_rgb_256, set_seed, work_dir, write_json)
 
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
@@ -76,6 +76,8 @@ def train(cfg: dict, model: str) -> dict:
     opt = torch.optim.AdamW(net.parameters(), lr=float(pc.get("lr", 3e-4)), weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs * ((len(X) + bs - 1) // bs))
     m, s = MEAN.to(dev), STD.to(dev)
+    dt = amp_dtype()
+    scaler = make_grad_scaler(dt)
     t0 = time.perf_counter()
     for ep in range(epochs):
         net.train()
@@ -85,18 +87,19 @@ def train(cfg: dict, model: str) -> dict:
             xb = X[idx].to(dev).permute(0, 3, 1, 2).float() / 255.0
             if torch.rand(1).item() < 0.5:
                 xb = xb.flip(3)
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", dt):
                 loss = nn.functional.cross_entropy(net((xb - m) / s).float(), Y[idx].to(dev))
             opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
             sched.step()
     net.eval()
     correct = 0
     with torch.no_grad():
         for i in range(0, len(VX), 64):
             xb = VX[i:i + 64].to(dev).permute(0, 3, 1, 2).float() / 255.0
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", dt):
                 correct += int((net((xb - m) / s).argmax(1).cpu() == VY[i:i + 64]).sum())
     meta = dict(model=model, n_train=len(X), epochs=epochs, val_acc=correct / len(VX),
                 seconds=round(time.perf_counter() - t0, 1))

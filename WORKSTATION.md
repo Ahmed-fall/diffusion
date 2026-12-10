@@ -53,7 +53,7 @@ python -m paper.benchmark --config configs/paper/scout.yaml
 python -m paper.benchmark --config configs/paper/full.yaml
 ```
 
-> **Multi-GPU workstations:** Set `PAPER_GPUS=0,1` (comma-separated GPU IDs) and optionally raise `generator.workers` / `seg.workers` in the YAML config.
+> **Multi-GPU & precision (automatic):** `paper/run.py` automatically detects and shards across all visible CUDA GPUs (including parallel SD-LoRA runs, 1 per GPU; set `PAPER_GPUS=0,1` only if you want to restrict to a subset). Precision auto-selects `bfloat16` on Ampere+ (`sm_80+`) and `float16` + `GradScaler` on Turing (`sm_75`, e.g. Quadro RTX 5000).
 
 ---
 

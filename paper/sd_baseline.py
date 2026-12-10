@@ -86,8 +86,9 @@ def main_subprocess(cfg_path: str, rep: int, n: int, pdef: dict):
     import torch.nn.functional as F
     from PIL import Image
 
-    from .common import (PowerMeter, load_config, load_script, manifests_dir, read_manifest_csv, read_mask_256,
-                         read_rgb_256, read_square_256, save_npz_atomic, set_seed, write_json)
+    from .common import (PowerMeter, amp_dtype, load_config, load_script, make_grad_scaler, manifests_dir,
+                         read_manifest_csv, read_mask_256, read_rgb_256, read_square_256, save_npz_atomic, set_seed,
+                         write_json)
     from .generator import gen_dir
     from .pools import iou, relabel_from_pixels, sample_bg_indices
 
@@ -140,6 +141,8 @@ def main_subprocess(cfg_path: str, rep: int, n: int, pdef: dict):
     params = [p for p in unet.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=float(sc.get("lr", 1e-4)), weight_decay=1e-2)
     steps, bs = int(sc.get("train_steps", 1000)), int(sc.get("batch", 2))
+    dt = amp_dtype()
+    scaler = make_grad_scaler(dt)
     unet.train()
     t0 = time.perf_counter()
     hist = []
@@ -152,14 +155,16 @@ def main_subprocess(cfg_path: str, rep: int, n: int, pdef: dict):
         t = torch.randint(0, sched.config.num_train_timesteps, (bs,), device=dev)
         zt = sched.add_noise(z, noise, t)
         inp = torch.cat([zt, mk, zm], 1)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", dt):
             pred = unet(inp, t, encoder_hidden_states=text.expand(bs, -1, -1)).sample.float()
         target = noise if pred_type == "epsilon" else sched.get_velocity(z, noise, t)
         loss = F.mse_loss(pred, target)
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         if it == 1 or it % max(1, steps // 10) == 0:
             hist.append(dict(it=it, loss=float(loss)))
             log(f"[sd] rep{rep} N{n} it {it}/{steps} loss {float(loss):.4f}")

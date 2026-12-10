@@ -68,6 +68,40 @@ def hf_cache_has(repo_id: str) -> bool:
     return snaps.is_dir() and any(snaps.iterdir())
 
 
+def amp_dtype():
+    """bfloat16 on Ampere+ (sm_80+); float16 on older CUDA GPUs such as Turing sm_75."""
+    import torch
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:
+        return torch.bfloat16
+    return torch.float16
+
+
+def make_grad_scaler(dtype=None):
+    """GradScaler enabled only when training in float16 (no-op for bfloat16/CPU)."""
+    import torch
+    if dtype is None:
+        dtype = amp_dtype()
+    enabled = (dtype == torch.float16) and torch.cuda.is_available()
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda", enabled=enabled)
+    return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+def visible_gpus() -> list[str | None]:
+    """GPU IDs for worker sharding: PAPER_GPUS env var if set, else all CUDA devices automatically."""
+    env = os.environ.get("PAPER_GPUS", "").strip()
+    if env:
+        return [g.strip() for g in env.split(",") if g.strip()]
+    try:
+        import torch
+        n = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        if n > 0:
+            return [str(i) for i in range(n)]
+    except Exception:
+        pass
+    return [None]
+
+
 def _deep_merge(base: dict, over: dict) -> dict:
     out = dict(base)
     for k, v in over.items():
@@ -208,7 +242,10 @@ class PowerMeter:
     Readings include anything else running on the GPU, so measure on an idle device.
     """
 
-    def __init__(self, gpu_index: int = 0, period_ms: int = 100):
+    def __init__(self, gpu_index: int | None = None, period_ms: int = 100):
+        if gpu_index is None:
+            cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+            gpu_index = int(cvd) if cvd.isdigit() else 0
         self.gpu, self.period = gpu_index, period_ms
         self.samples: list[tuple[float, float]] = []
         self.joules = self.seconds = 0.0

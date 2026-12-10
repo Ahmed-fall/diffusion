@@ -41,6 +41,32 @@ class TestCommonAndConfigs(unittest.TestCase):
                 pd_ = grid.pool_def(cfg, a["pool"])
                 self.assertAlmostEqual(pd_["bg_ccic_frac"], 0.5, places=6)
 
+    def test_amp_and_gpu_helpers(self):
+        import os
+        import torch
+        dt = common.amp_dtype()
+        self.assertIn(dt, (torch.bfloat16, torch.float16))
+        sc = common.make_grad_scaler(dt)
+        self.assertEqual(sc.is_enabled(), (dt == torch.float16) and torch.cuda.is_available())
+        old = os.environ.get("PAPER_GPUS")
+        try:
+            os.environ["PAPER_GPUS"] = "0,1"
+            self.assertEqual(common.visible_gpus(), ["0", "1"])
+        finally:
+            if old is None:
+                os.environ.pop("PAPER_GPUS", None)
+            else:
+                os.environ["PAPER_GPUS"] = old
+        old_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        try:
+            os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+            self.assertEqual(common.PowerMeter().gpu, 1)
+        finally:
+            if old_cvd is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = old_cvd
+
     def test_full_and_smoke_plan_no_error(self):
         for rel in ("configs/paper/full.yaml", "configs/paper/scout.yaml"):
             cfg = common.load_config(common.ROOT / rel)

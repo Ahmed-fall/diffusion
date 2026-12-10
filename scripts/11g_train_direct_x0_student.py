@@ -16,6 +16,8 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
+AMP_DTYPE = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8) else torch.float16
+
 
 def load_s11(path):
     import importlib.util
@@ -34,7 +36,7 @@ def teacher_sample_from_noise(model, z_inp, mask, eps_in, abar, ts, dev):
         ab = abar[int(t)].view(1, 1, 1, 1)
         tb = torch.full((z.shape[0],), int(t), device=dev, dtype=torch.long)
         cond = torch.cat([z, mask, z_inp], dim=1)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", AMP_DTYPE):
             eps = model(cond, tb).float()
         z0 = (z - (1 - ab).sqrt() * eps) / ab.sqrt()
         if lim is not None:
@@ -92,7 +94,7 @@ def pairs_loss(model, pairs, dev, batch=64, beta=0.05, hole_weight=10.0):
         bg = pairs["bg"][start:end].float().to(dev)
         target = pairs["target"][start:end].float().to(dev)
         t = torch.full((end - start,), 999, device=dev, dtype=torch.long)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", AMP_DTYPE):
             pred = model(torch.cat([noise, mask, bg], dim=1), t).float()
         weight = 1.0 + hole_weight * mask
         loss = (F.smooth_l1_loss(pred, target, beta=beta, reduction="none") * weight).mean()
@@ -105,7 +107,7 @@ def sample_student(model, z_inp, mask, seed, dev):
     g = torch.Generator(device=dev).manual_seed(seed)
     noise = torch.randn(z_inp.shape, generator=g, device=dev)
     t = torch.full((z_inp.shape[0],), 999, device=dev, dtype=torch.long)
-    with torch.autocast("cuda", torch.bfloat16):
+    with torch.autocast("cuda", AMP_DTYPE):
         z0 = model(torch.cat([noise, mask, z_inp], dim=1), t).float()
     return mask * z0 + (1 - mask) * z_inp
 
@@ -251,6 +253,9 @@ def main():
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=args.student_iters, eta_min=2e-5)
     ema = s11.StudentEMA(student)
+    scaler = (torch.amp.GradScaler("cuda", enabled=(AMP_DTYPE == torch.float16))
+              if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler")
+              else torch.cuda.amp.GradScaler(enabled=(AMP_DTYPE == torch.float16)))
     train_rng = torch.Generator().manual_seed(args.seed + 30)
     best_val = float("inf")
     best_ema_state = None
@@ -265,7 +270,7 @@ def main():
             bg = val_pairs["bg"][start:end].float().to(dev)
             target = val_pairs["target"][start:end].float().to(dev)
             t = torch.full((end - start,), 999, device=dev, dtype=torch.long)
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", AMP_DTYPE):
                 pred = student(torch.cat([noise, mask, bg], dim=1), t).float()
             weight = 1.0 + args.hole_weight * mask
             losses.append(float((F.smooth_l1_loss(pred, target, beta=args.huber_beta,
@@ -280,15 +285,17 @@ def main():
         target = train_pairs["target"][ids].float().to(dev)
         t = torch.full((args.batch,), 999, device=dev, dtype=torch.long)
         student.train()
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", AMP_DTYPE):
             pred = student(torch.cat([noise, mask, bg], dim=1), t).float()
         weight = 1.0 + args.hole_weight * mask
         loss = (F.smooth_l1_loss(pred, target, beta=args.huber_beta,
                                 reduction="none") * weight).mean()
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
         scheduler.step()
         ema.update(student, it)
 

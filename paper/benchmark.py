@@ -146,7 +146,9 @@ def run_benchmark(cfg: dict) -> dict:
     vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 2)
     log(f"[bench] measuring throughput on {name} ({vram_gb} GB VRAM)")
 
-    from .common import load_script
+    from .common import amp_dtype, load_script, make_grad_scaler
+    dt = amp_dtype()
+    scaler = make_grad_scaler(dt)
     s28 = load_script("28_seg_shootout.py", "s28_bench")
     s11 = load_script("11_train_inpaint_and_distill.py", "s11_bench")
 
@@ -158,18 +160,18 @@ def run_benchmark(cfg: dict) -> dict:
         net = s28.build_net(model).to(dev).train()
         opt = torch.optim.AdamW(net.parameters(), lr=3e-4)
         for _ in range(5):  # warmup
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", dt):
                 lg = net(xb)
                 loss = F.binary_cross_entropy_with_logits(lg.float(), yb) + s28.dice_loss(lg.float(), yb)
-            opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+            opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         n_steps = 40
         for _ in range(n_steps):
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", dt):
                 lg = net(xb)
                 loss = F.binary_cross_entropy_with_logits(lg.float(), yb) + s28.dice_loss(lg.float(), yb)
-            opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+            opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
         torch.cuda.synchronize()
         sec_per_step = (time.perf_counter() - t0) / n_steps
         # 25 epochs * (200/16 = 13 steps) = 325 train steps + ~20% val/eval overhead
@@ -184,16 +186,16 @@ def run_benchmark(cfg: dict) -> dict:
     ztgt = torch.randn(64, 4, 32, 32, device=dev)
     ts = torch.full((64,), 999, device=dev, dtype=torch.long)
     for _ in range(5):
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", dt):
             loss = F.smooth_l1_loss(student(zin, ts).float(), ztgt)
-        opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+        opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     n_steps = 50
     for _ in range(n_steps):
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", dt):
             loss = F.smooth_l1_loss(student(zin, ts).float(), ztgt)
-        opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+        opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
     torch.cuda.synchronize()
     s_per_step = (time.perf_counter() - t0) / n_steps
     # Scale teacher/base/adv/sd conservatively relative to measured student step speed

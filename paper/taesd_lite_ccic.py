@@ -21,17 +21,18 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .common import (CCIC_MASTER, CCIC_VAL_LOCKED, TAESD_LITE_CCIC_CKPT, hf_cache_has, load_script, log,
-                     read_manifest_csv, read_rgb_256, set_seed, write_json)
+from .common import (CCIC_MASTER, CCIC_VAL_LOCKED, TAESD_LITE_CCIC_CKPT, amp_dtype, hf_cache_has, load_script, log,
+                     make_grad_scaler, read_manifest_csv, read_rgb_256, set_seed, write_json)
 
 
 def encode_ccic_subset(vae, paths: list[str], dev: str, batch: int = 16) -> torch.Tensor:
+    dt = amp_dtype()
     latents = []
     with torch.no_grad():
         for i in range(0, len(paths), batch):
             imgs = np.stack([read_rgb_256(p) for p in paths[i:i + batch]])
             x = torch.from_numpy(imgs).permute(0, 3, 1, 2).float() / 127.5 - 1.0
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", dt):
                 z = vae.encode(x.to(dev)).latents.float()
             latents.append(z.cpu())
     return torch.cat(latents, dim=0)
@@ -89,6 +90,8 @@ def distill(out_fp: Path = TAESD_LITE_CCIC_CKPT, n_per_class: int = 1000, steps:
     opt = torch.optim.AdamW(lite.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.01)
 
+    dt = amp_dtype()
+    scaler = make_grad_scaler(dt)
     lite.train()
     ema_loss = None
     t_train = time.perf_counter()
@@ -120,18 +123,20 @@ def distill(out_fp: Path = TAESD_LITE_CCIC_CKPT, n_per_class: int = 1000, steps:
             z_all = z_all.flip(2)
 
         with torch.no_grad():
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", dt):
                 y_teacher = vae.decode(z_all / scaling).sample.float()
             w = torch.ones((len(z_all), 1, 256, 256), device=dev)
 
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast("cuda", dt):
             y_pred = lite(z_all)
             loss = s31.edge_losses(y_pred.float(), y_teacher, w)
 
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(lite.parameters(), 2.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         sched.step()
 
         lv = float(loss.detach())
@@ -145,7 +150,7 @@ def distill(out_fp: Path = TAESD_LITE_CCIC_CKPT, n_per_class: int = 1000, steps:
     with torch.no_grad():
         for i in range(0, len(z_val), 16):
             zb = z_val[i:i + 16].to(dev)
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", dt):
                 yt = ((vae.decode(zb / scaling).sample.float() + 1.0) / 2.0).clamp(0, 1)
                 yp = ((lite(zb).float() + 1.0) / 2.0).clamp(0, 1)
             mses.append(((yp - yt) ** 2).mean(dim=(1, 2, 3)).cpu())

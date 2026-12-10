@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 from . import grid
-from .common import ROOT, load_config, log, work_dir, write_json
+from .common import ROOT, load_config, log, visible_gpus, work_dir, write_json
 
 
 # ------------------------------------------------------------------- pools
@@ -125,12 +125,23 @@ def stage_adv(cfg, phase):
 
 
 def stage_sd(cfg, phase):
+    from .sd_baseline import sd_raw_fp
     arms = grid.phase_arms(cfg, phase)
+    cmds = []
     for name, r, n in grid.pools_needed(cfg, arms):
         d = grid.pool_def(cfg, name)
         if d["source"] == "sd":
-            from .sd_baseline import run_sd
-            run_sd(cfg, d, r, n)
+            if sd_raw_fp(cfg, d, r, n).exists():
+                continue
+            cmds.append([sys.executable, "-m", "paper.sd_baseline", "--config", cfg["_path"],
+                         "--rep", str(r), "--n", str(n), "--pool_def", json.dumps(d)])
+    if not cmds:
+        return
+    gpus = visible_gpus()
+    workers = max(1, min(len(cmds), len(gpus)))
+    log(f"[run] phase {phase}: {len(cmds)} SD baseline runs ({workers} parallel across GPUs {gpus})")
+    _run_parallel(cmds, workers, work_dir(cfg) / "logs" / f"sd_phase{phase}",
+                  cfg_env={"HF_HUB_OFFLINE": "0"})
 
 
 def stage_pools(cfg, phase):
@@ -163,9 +174,9 @@ def stage_seg(cfg, phase):
 
 
 def _run_parallel(cmds, workers, log_dir: Path, progress=None, total=None, cfg_env=None):
-    """Run commands with at most `workers` at once; spread over cfg GPUs via CUDA_VISIBLE_DEVICES."""
+    """Run commands with at most `workers` at once; spread over PAPER_GPUS or all visible GPUs."""
     log_dir.mkdir(parents=True, exist_ok=True)
-    gpus = os.environ.get("PAPER_GPUS", "").split(",") if os.environ.get("PAPER_GPUS") else [None]
+    gpus = visible_gpus()
     pending, running, failed = list(enumerate(cmds)), [], []
     t0, last = time.time(), 0.0
     while pending or running:
