@@ -26,8 +26,9 @@ import numpy as np
 import pandas as pd
 import torch
 
-from .common import (ROOT, TAESD_LITE_CCIC_CKPT, TAESD_LITE_LEGACY_CKPT, amp_dtype, load_script, log, read_json,
-                     read_manifest_csv, read_mask_256, read_rgb_256, read_square_256, save_npz_atomic, write_json)
+from .common import (PowerMeter, ROOT, TAESD_LITE_CCIC_CKPT, TAESD_LITE_LEGACY_CKPT, amp_dtype, load_script, log,
+                     read_json, read_manifest_csv, read_mask_256, read_rgb_256, read_square_256, save_npz_atomic,
+                     write_json)
 
 TAU_BLUR = 2.5468677236519603
 TAU_UPPER = 25.491836401845898
@@ -160,48 +161,51 @@ def student_raw_pool(gen_dir: Path, out_fp: Path, n_raw: int, seed: int, decoder
     lapvar, align, mask_idx, bg_idx = [], [], [], []
     t_gen, done = 0.0, 0
     t0 = time.perf_counter()
-    while done < n_raw:
-        b = min(chunk, n_raw - done)
-        mi = rng.integers(len(raw_masks), size=b)
-        bi = all_bi[done:done + b]
-        sel_m, sel_b = torch.as_tensor(mi), torch.as_tensor(bi)
-        torch.cuda.synchronize()
-        tg = time.perf_counter()
-        z0 = s11g.sample_student(student, bg_latents[sel_b].float().to(DEV),
-                                 hard_bank[sel_m].float().to(DEV), seed + 7919 * (done + 1), DEV)
-        if lite is None:
-            dec = m11.decode_basis(vae, z0, float(scaling))
-        else:
-            with torch.autocast("cuda", amp_dtype()):
-                dec = ((lite(z0.float()) + 1.0) / 2.0).clamp(0, 1).float().cpu()
-        torch.cuda.synchronize()
-        t_gen += time.perf_counter() - tg
-        bg01 = bg_imgs[sel_b].float() / 255.0
-        mpx = torch.stack([torch.from_numpy(holes_all[int(k)]) for k in mi])[:, None].float()
-        img = (mpx * dec + (1.0 - mpx) * bg01).clamp(0, 1)
-        if texture:
-            grain = torch.randn(*img.shape, generator=torch.Generator().manual_seed(seed + 104729 + done))
-            img = s12.texture_pass(img, mpx, TEX_LAM, TEX_ALPHA, grain=grain)
-        img_u8 = (img * 255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).numpy()
-        img_f = img.permute(0, 2, 3, 1).float().numpy()
-        bg_u8 = bg_imgs[sel_b].permute(0, 2, 3, 1).numpy()
-        for j in range(b):
-            thin = (raw_masks[int(mi[j])] > 0.5).astype(np.uint8)
-            hole = holes_all[int(mi[j])]
-            rl, soft = relabel_from_pixels(img_u8[j], bg_u8[j], hole)
-            out["imgs"].append(img_u8[j]); out["mask"].append(thin)
-            out["relabel"].append(rl); out["soft"].append(soft)
-            lapvar.append(s12.lapvar_128(s12.crop_square(img_f[j], hole)))
-            align.append(iou(rl, thin))
-        mask_idx.extend(mi.tolist()); bg_idx.extend(bi.tolist())
-        done += b
+    with PowerMeter() as pm:
+        while done < n_raw:
+            b = min(chunk, n_raw - done)
+            mi = rng.integers(len(raw_masks), size=b)
+            bi = all_bi[done:done + b]
+            sel_m, sel_b = torch.as_tensor(mi), torch.as_tensor(bi)
+            torch.cuda.synchronize()
+            tg = time.perf_counter()
+            z0 = s11g.sample_student(student, bg_latents[sel_b].float().to(DEV),
+                                     hard_bank[sel_m].float().to(DEV), seed + 7919 * (done + 1), DEV)
+            if lite is None:
+                dec = m11.decode_basis(vae, z0, float(scaling))
+            else:
+                with torch.autocast("cuda", amp_dtype()):
+                    dec = ((lite(z0.float()) + 1.0) / 2.0).clamp(0, 1).float().cpu()
+            torch.cuda.synchronize()
+            t_gen += time.perf_counter() - tg
+            bg01 = bg_imgs[sel_b].float() / 255.0
+            mpx = torch.stack([torch.from_numpy(holes_all[int(k)]) for k in mi])[:, None].float()
+            img = (mpx * dec + (1.0 - mpx) * bg01).clamp(0, 1)
+            if texture:
+                grain = torch.randn(*img.shape, generator=torch.Generator().manual_seed(seed + 104729 + done))
+                img = s12.texture_pass(img, mpx, TEX_LAM, TEX_ALPHA, grain=grain)
+            img_u8 = (img * 255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).numpy()
+            img_f = img.permute(0, 2, 3, 1).float().numpy()
+            bg_u8 = bg_imgs[sel_b].permute(0, 2, 3, 1).numpy()
+            for j in range(b):
+                thin = (raw_masks[int(mi[j])] > 0.5).astype(np.uint8)
+                hole = holes_all[int(mi[j])]
+                rl, soft = relabel_from_pixels(img_u8[j], bg_u8[j], hole)
+                out["imgs"].append(img_u8[j]); out["mask"].append(thin)
+                out["relabel"].append(rl); out["soft"].append(soft)
+                lapvar.append(s12.lapvar_128(s12.crop_square(img_f[j], hole)))
+                align.append(iou(rl, thin))
+            mask_idx.extend(mi.tolist()); bg_idx.extend(bi.tolist())
+            done += b
     arrays = {k: np.stack(v) for k, v in out.items()}
     save_npz_atomic(out_fp, **arrays, lapvar=np.array(lapvar, np.float32), align_iou=np.array(align, np.float32),
                     mask_idx=np.array(mask_idx), bg_idx=np.array(bg_idx))
     meta = dict(kind="student", gen_dir=str(gen_dir), n=n_raw, seed=seed, decoder=decoder, texture=texture,
                 student_ckpt=str(student_ckpt or gen_dir / "student" / "ckpt_student_direct_x0.pt"),
                 bg_ccic_frac_req=bg_ccic_frac, bg_ccic_frac_actual=round(bg_ccic_actual, 4),
-                gpu_ms_per_img=round(1000 * t_gen / n_raw, 3), seconds=round(time.perf_counter() - t0, 1),
+                gpu_ms_per_img=round(1000 * t_gen / n_raw, 3),
+                gpu_joules_per_img=round(pm.joules / n_raw, 4) if pm.joules else None,
+                seconds=round(time.perf_counter() - t0, 1),
                 lapvar_band_pass=float(np.mean((np.array(lapvar) >= TAU_BLUR) & (np.array(lapvar) <= TAU_UPPER))),
                 align_iou_median=float(np.median(align)))
     write_json(meta_fp, meta)

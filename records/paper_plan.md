@@ -26,8 +26,8 @@ usefulness, not by perceptual sharpness.
 - Cost: generator chain retrain ~10 min; one segmentation run ~20 s (ResNet18) / ~11 s (MobileNetV3).
 
 ## Phase 0: lock the protocol (week 1)
-- **Day-1 Scout (`configs/paper/scout.yaml`):** before locking `records/preregistration.md` or touching `crack500_test`, run a fast 1-replicate pilot (dedicated seed `9001`, evaluated on photo-disjoint `val_holdout` + the 5 cross-datasets, with an exact 50/50 CCIC/CRACK500 background mix across $N \in \{10, 25, 50\}$) across 6 arms (`real_strong`, `bgneg_strong`, `cutpaste_strong`, `ours_strong`, `ours_relabel_strong`, `sd_strong`). Use the scout to choose the final fork (current pipeline vs. Path A high-res mask-conditioned decoder vs. Path B cross-domain edge framing vs. analysis paper), then lock `records/preregistration.md`.
-- `records/preregistration.md` (draft ready; lock after scout):
+- **Day-1 Scout (`configs/paper/scout.yaml`, completed 2026-12-11 on 2× Quadro RTX 5000):** 1 dedicated pilot replicate (`seed: 9001`), evaluated strictly on `val_holdout` + 5 cross-datasets (`crack500_test` untouched), exact 50/50 CCIC/CRACK500 background mix across $N \in \{10, 25, 50\}$. Result: `bgneg_strong` hurt vs `real_strong`; `ours_relabel_strong` was #1 on MobileNetV3 at all $N$ (`+0.91..+1.24` Dice) and ResNet18 at $N=10$ (`+0.89`), achieved +3 to +22 F1 cross-dataset gains (DeepCrack/CFD/CrackTree200/AEL), and matched/beat SD v1.5 + LoRA (`2,308 ms / 412 J/img`) at `3.6 ms/img` on RTX 5000 (`31.7 ms / 0.165 J/img` on Jetson Nano). **Fork locked:** proceed with `configs/paper/full.yaml` (Phases 1 → G1 → 2 → G2 → 3 → 5) with `bg_ccic_frac: 0.5`, student `PowerMeter`, and fair `sd_relabel_strong` in Phase 3.
+- `records/preregistration.md` (**LOCKED 2026-12-11** prior to `full.yaml`):
   - Primary endpoint: CRACK500 test Dice vs the best control.
   - Secondary endpoints: IoU, PR-AUC, cross-dataset `f1_tol2` (CFD, CrackTree200, AEL, GAPS384, DeepCrack).
   - Analysis: one-sample t-test on replicate means + hierarchical bootstrap CI; Holm correction.

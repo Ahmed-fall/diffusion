@@ -1,14 +1,14 @@
 # Preregistration: Few-Shot Edge-Deployable Crack Synthesis for Pixel Segmentation
 
-> **STATUS: DRAFT — DO NOT LOCK UNTIL THE DAY-1 SCOUT (`configs/paper/scout.yaml`) PICKS THE RESEARCH FORK.**
+> **STATUS: LOCKED (2026-12-11, post-scout, prior to any `full.yaml` run on `crack500_test`).**
 >
-> The scout runs on a dedicated pilot seed (`9001`) and evaluates CRACK500 exclusively on `val_holdout` (~290 photo-disjoint official validation images), leaving `crack500_test` untouched. Once the scout outcome is reviewed, finalize any protocol adjustments (e.g., Path A architecture or Path B primary framing), record the git commit hash and date below, and freeze this document before running `configs/paper/full.yaml`.
+> The Day-1 Scout (`configs/paper/scout.yaml`, dedicated pilot seed `9001`, evaluated strictly on `val_holdout` + 5 cross-datasets with `crack500_test` untouched) validated the Method + Edge Pareto + Cross-Domain fork: `bgneg_strong` degraded accuracy vs `real_strong`, `ours_relabel_strong` outperformed `real_strong` and `cutpaste_strong` in-domain at low $N$ and by +3 to +22 F1 across CFD/DeepCrack/CrackTree200/AEL, and matched/beat Stable Diffusion v1.5 + LoRA at ~600× faster generation (3.6 ms vs 2,308 ms on Quadro RTX 5000) and ~2,500× lower edge energy (0.165 J on Jetson Nano vs 412 J/img for SD-LoRA). Three pre-lock refinements were applied before freezing: (1) `bg_ccic_frac: 0.5` + `crops_per_image: 2` carried into `full.yaml`, (2) `PowerMeter` added to student pool generation for apples-to-apples workstation J/img, and (3) `sd_relabel_strong` added to Phase 3 so pixel-difference relabeling is evaluated fairly on SD-LoRA as well.
 
 | Field | Value |
 | --- | --- |
-| Status | **DRAFT (pre-scout)** |
-| Locked date | _TBD after scout_ |
-| Locked git commit | _TBD after scout_ |
+| Status | **LOCKED (pre-`full.yaml`, `crack500_test` untouched)** |
+| Locked date | 2026-12-11 |
+| Fork decision | Method + Rigorous Evaluation (full `configs/paper/full.yaml`, Phases 1 → G1 → 2 → G2 → 3 → 5) |
 | Config file | `configs/paper/full.yaml` |
 
 ---
@@ -23,7 +23,7 @@ Pixel-level crack annotations are expensive, whereas image-level crack/no-crack 
 - **Replicates:** $R = 5$ disjoint label replicates (`seed: 2026`), each owning disjoint CRACK500 source photos.
 - **Nested label budgets:** $N \in \{10, 25, 50, 100, 250\}$ within each replicate (`N=10` $\subset$ `N=25` $\subset \dots \subset$ `N=250`), ordered round-robin across source photos so small budgets span many photos.
 - **Primary validation set:** Each replicate has its own photo-disjoint validation set of $\le 50$ labelled CRACK500 images (`val_rep<r>`). Model checkpoint and binarization threshold selection use `val_rep<r>` only. The full cleaned official validation set (`val_full`) is retained for sensitivity checks only.
-- **Per-replicate generator retraining:** Mask prior, background pool, teacher, and student are retrained independently per `(replicate, N)`.
+- **Per-replicate generator retraining:** Mask prior, background pool, teacher, and student are retrained independently per `(replicate, N)`. All synthetic and control pools enforce an exact 50/50 CCIC/CRACK500 background mix (`bg_ccic_frac: 0.5`, `crops_per_image: 2`) across all $N \in \{10, 25, 50, 100, 250\}$ to eliminate background-ratio confounding across the $N$-curve.
 - **Leakage-free TAESD-Lite decoder:** Distilled strictly on CCIC training images (excluding `val_locked_1000_balanced.csv`, zero CRACK500 images).
 - **Automated audit (`paper/audit.py`):** Verifies zero overlap between train/val/backgrounds and `crack500_test` by filepath, file MD5, and source photo, tracing every cropped background via `source_image`. Any failed check aborts the run.
 
@@ -49,7 +49,7 @@ Pixel-level crack annotations are expensive, whereas image-level crack/no-crack 
 - Edge decoder equivalence: `ours_lite_strong` (CCIC-only `TAESD-Lite` decoder at $N=50$).
 
 ### Phase 3 (External Upper Bound) & Phase 5 (Quality vs. Utility)
-- `sd_strong`: Stable Diffusion v1.5 inpainting + LoRA (`rank=8`, 1,000 steps) trained on the exact same $N$ pairs and generating onto the exact same backgrounds and masks, with measured GPU J/img.
+- `sd_strong` & `sd_relabel_strong`: Stable Diffusion v1.5 inpainting + LoRA (`rank=8`, 1,000 steps) trained on the exact same $N$ pairs and generating onto the exact same backgrounds and masks, evaluated both with standard synthetic masks (`sd_strong`) and with the same pixel-difference `bg - gen` relabeling (`sd_relabel_strong`), with measured workstation GPU J/img alongside `ours` GPU J/img and Jetson Nano J/img.
 - Quality vs. Utility: Spearman rank correlation (2,000-resample bootstrap 95% CI) between pool metrics (whole-image KID, crack-crop KID, median LapVar, median align IoU, label area) and downstream $\Delta\text{Dice}$ vs `real_strong`.
 
 ## 5. Statistical Analysis Plan

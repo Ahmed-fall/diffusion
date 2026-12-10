@@ -41,6 +41,12 @@ class TestCommonAndConfigs(unittest.TestCase):
                 pd_ = grid.pool_def(cfg, a["pool"])
                 self.assertAlmostEqual(pd_["bg_ccic_frac"], 0.5, places=6)
 
+        fcfg = common.load_config(common.ROOT / "configs/paper/full.yaml")
+        self.assertAlmostEqual(grid.pool_def(fcfg, "ours")["bg_ccic_frac"], 0.5, places=6)
+        p3_arms = [a["arm"] for a in grid.phase_arms(fcfg, "3")]
+        self.assertIn("sd_relabel_strong", p3_arms)
+        self.assertIn("ours_relabel_strong", p3_arms)
+
     def test_amp_and_gpu_helpers(self):
         import os
         import torch

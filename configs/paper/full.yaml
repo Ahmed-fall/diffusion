@@ -17,7 +17,7 @@ splits:
 
 backgrounds:
   n_ccic: 50                 # CCIC negatives (image-level labels)
-  crops_per_image: 1         # crack-free windows cut from each labelled CRACK500 image
+  crops_per_image: 2         # crack-free windows cut from each labelled CRACK500 image (enough crops at N=10)
 
 cross_datasets: [cfd, cracktree200, ael, gaps384, deepcrack]
 
@@ -46,6 +46,7 @@ ccic_pretrain: {epochs: 5, lr: 3.0e-4, seed: 0}
 pools:
   n: 500                     # synthetic pairs per pool (as in the earlier shootout)
   raw_n: 1500                # generated before selection (gates keep a subset)
+  bg_ccic_frac: 0.5          # exact 50/50 CCIC/CRACK500 mix across all N (neutralizes background-ratio confound)
   seed: 7
   defs:
     # phase 1
@@ -69,6 +70,7 @@ pools:
     ours_lite:      {source: student, gen: ours, decoder: taesd_lite}            # edge decoder (TOST)
     # phase 3
     sd:             {source: sd, gen: ours}
+    sd_relabel:     {source: sd, gen: ours, label: relabel}                      # fair pixel-diff relabel on SD too
 
 seg:
   models: [resnet18_unet, mobilenetv3_unet]
@@ -168,16 +170,28 @@ phases:
       - {name: F_adversarial_student, family: fixes, a: adv_strong, b: ours_notex_strong}
       - {name: F_adversarial_plus_relabel, family: fixes, a: adv_relabel_strong, b: ours_strong}
       - {name: F_backgrounds_2k, family: fixes, a: ours_bg2k_strong, b: ours_strong}
+      - {name: F_relabel_deepcrack, family: fixes_cross, a: ours_relabel_strong, b: ours_strong, metric: deepcrack.f1_tol2}
+      - {name: F_relabel_cfd, family: fixes_cross, a: ours_relabel_strong, b: ours_strong, metric: cfd.f1_tol2}
+      - {name: F_adv_relabel_deepcrack, family: fixes_cross, a: adv_relabel_strong, b: ours_strong, metric: deepcrack.f1_tol2}
       - {name: E_taesd_lite_equivalence, family: equivalence, type: equivalence, margin: 0.005,
          a: ours_lite_strong, b: ours_strong, n_levels: primary}
     gate: {name: G2, comparisons: ["F_*"], min_delta: 0.0, alpha: 0.05}
 
   "3":
-    # After G2, point the 'final' pool at the selected configuration (e.g. copy the adv_relabel def).
+    # After G2, add/point any extra winning arm here; ours_strong & ours_relabel_strong reuse Phase 1/2 runs.
     arms:
       - {arm: real_strong, n_levels: low}
       - {arm: ours_strong, pool: ours, n_levels: low}
+      - {arm: ours_relabel_strong, pool: ours_relabel, n_levels: low}
       - {arm: sd_strong, pool: sd, n_levels: low}
+      - {arm: sd_relabel_strong, pool: sd_relabel, n_levels: low}
     comparisons:
       - {name: B_ours_vs_sd, family: baseline, a: ours_strong, b: sd_strong}
+      - {name: B_ours_relabel_vs_sd, family: baseline, a: ours_relabel_strong, b: sd_strong}
+      - {name: B_ours_relabel_vs_sd_relabel, family: baseline, a: ours_relabel_strong, b: sd_relabel_strong}
+      - {name: B_sd_relabel_vs_sd, family: baseline, a: sd_relabel_strong, b: sd_strong}
       - {name: B_sd_vs_strong_aug, family: baseline, a: sd_strong, b: real_strong}
+      - {name: B_ours_relabel_vs_sd_deepcrack, family: baseline_cross, a: ours_relabel_strong, b: sd_strong, metric: deepcrack.f1_tol2}
+      - {name: B_ours_relabel_vs_sd_relabel_deepcrack, family: baseline_cross, a: ours_relabel_strong, b: sd_relabel_strong, metric: deepcrack.f1_tol2}
+      - {name: B_ours_relabel_vs_sd_cfd, family: baseline_cross, a: ours_relabel_strong, b: sd_strong, metric: cfd.f1_tol2}
+      - {name: B_ours_relabel_vs_sd_relabel_cfd, family: baseline_cross, a: ours_relabel_strong, b: sd_relabel_strong, metric: cfd.f1_tol2}
