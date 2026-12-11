@@ -947,7 +947,7 @@ def main():
           flush=True)
     latent_abs = torch.cat([T["z_true"].float().abs().flatten(),
                             T["z_inp"].float().abs().flatten()])
-    latent_clip = float(torch.quantile(latent_abs, 0.999).item())
+    latent_clip = float(np.quantile(latent_abs.numpy(), 0.999))
     del latent_abs
     print(f"[latent] x0 clip range +/-{latent_clip:.4f} (99.9th percentile)", flush=True)
 
