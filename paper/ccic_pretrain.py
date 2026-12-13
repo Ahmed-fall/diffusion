@@ -14,7 +14,6 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-import torchvision as tv
 
 from .common import (CCIC_BASE_SUBSET, CCIC_SCARCITY, CCIC_VAL_LOCKED, amp_dtype, load_config, log,
                      make_grad_scaler, read_manifest_csv, read_rgb_256, set_seed, work_dir, write_json)
@@ -24,6 +23,7 @@ STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
 
 
 def classifier(model: str) -> nn.Module:
+    import torchvision as tv
     if model == "resnet18_unet":
         m = tv.models.resnet18(weights=tv.models.ResNet18_Weights.DEFAULT)
         m.fc = nn.Linear(m.fc.in_features, 2)

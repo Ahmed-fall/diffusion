@@ -35,7 +35,7 @@ def _needs_full_gen(cfg, phase, g):
     for a in grid.phase_arms(cfg, phase):
         if a["pool"] and n in a["n_levels"]:
             d = grid.pool_def(cfg, a["pool"])
-            if d["source"] in ("student", "sd") and d.get("gen", "ours") == v:
+            if d["source"] in ("student", "sd", "iad") and d.get("gen", "ours") == v:
                 return True
     return False
 
@@ -57,6 +57,8 @@ def _phase_counts(cfg: dict, phase: str) -> dict:
                 adv_runs.add((d.get("gen", "ours"), d["student"], r, n))
         elif d["source"] == "sd":
             sd_runs.add((r, n, d["raw_n"]))
+        elif d["source"] == "iad":
+            student_pools += 1
         elif d["source"] == "control":
             control_pools += 1
     jobs = grid.jobs_for(cfg, arms)

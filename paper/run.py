@@ -54,6 +54,12 @@ def raw_student_fp(cfg, d: dict, rep: int, n: int) -> Path:
     return work_dir(cfg) / "pools" / "raw" / key / f"rep{rep}_N{n}.npz"
 
 
+def raw_iad_fp(cfg, d: dict, rep: int, n: int) -> Path:
+    sig = float(d.get("sigma_d", 4.0))
+    key = f"iad_{d.get('gen', 'ours')}_{d.get('student', 'iad')}_s{sig:g}_{d['raw_n']}{_bgc_suffix(d)}"
+    return work_dir(cfg) / "pools" / "raw" / key / f"rep{rep}_N{n}.npz"
+
+
 def build_pool(cfg, name: str, rep: int, n: int) -> Path:
     from .generator import gen_dir, prepare_inputs
     from .pools import control_raw_pool, student_raw_pool, write_spec
@@ -95,6 +101,16 @@ def build_pool(cfg, name: str, rep: int, n: int) -> Path:
         raw = sd_raw_fp(cfg, d, rep, n)
         if not raw.exists():
             raise FileNotFoundError(f"{raw} missing (run the 'sd' stage first)")
+    elif d["source"] == "iad":
+        from .iad_student import iad_raw_pool
+        gdir = gen_dir(cfg, d.get("gen", "ours"), rep, n)
+        sname = d.get("student", "iad")
+        ck = gdir / sname / "ckpt_iad_student.pt"
+        if not ck.exists():
+            raise FileNotFoundError(f"{ck} missing (run the 'iad' stage first)")
+        raw = raw_iad_fp(cfg, d, rep, n)
+        iad_raw_pool(gdir, raw, d["raw_n"], seed, student_name=sname,
+                     sigma_d=float(d.get("sigma_d", 4.0)), bg_ccic_frac=bg_ccic_frac)
     else:
         raise ValueError(f"unknown pool source {d['source']}")
     return write_spec(spec_fp, raw, select=d["select"], label=d["label"], n=d["n"], pool_def=name, **extra)
@@ -118,9 +134,32 @@ def _needs_full_generator(cfg, phase, g):
     for a in grid.phase_arms(cfg, phase):
         if a["pool"] and n in a["n_levels"]:
             d = grid.pool_def(cfg, a["pool"])
-            if d["source"] in ("student", "sd") and d.get("gen", "ours") == v:
+            if d["source"] in ("student", "sd", "iad") and d.get("gen", "ours") == v:
                 return True
     return False
+
+
+def stage_iad(cfg, phase):
+    from .generator import gen_dir
+    arms = grid.phase_arms(cfg, phase)
+    cmds, seen = [], set()
+    for name, r, n in grid.pools_needed(cfg, arms):
+        d = grid.pool_def(cfg, name)
+        if d["source"] == "iad":
+            v = d.get("gen", "ours")
+            sname = d.get("student", "iad")
+            ck = gen_dir(cfg, v, r, n) / sname / "ckpt_iad_student.pt"
+            if ck in seen or ck.exists():
+                continue
+            seen.add(ck)
+            cmds.append([sys.executable, "-m", "paper.iad_student", "--config", cfg["_path"],
+                         "--variant", v, "--name", sname, "--rep", str(r), "--n", str(n)])
+    if not cmds:
+        return
+    gpus = visible_gpus()
+    workers = max(1, min(len(cmds), len(gpus)))
+    log(f"[run] phase {phase}: {len(cmds)} VAE-free IAD student runs ({workers} parallel across GPUs {gpus})")
+    _run_parallel(cmds, workers, work_dir(cfg) / "logs" / f"iad_phase{phase}")
 
 
 def stage_adv(cfg, phase):
@@ -247,6 +286,7 @@ def phases(cfg):
 def stage_phase(cfg, phase):
     stage_generators(cfg, phase)
     stage_adv(cfg, phase)
+    stage_iad(cfg, phase)
     stage_sd(cfg, phase)
     stage_pools(cfg, phase)
     stage_seg(cfg, phase)
@@ -277,10 +317,10 @@ def main():
         from .ccic_pretrain import train
         for m in cfg["seg"]["models"]:
             train(cfg, m)
-    elif st in ("generators", "adv", "sd", "pools", "seg", "phase"):
+    elif st in ("generators", "adv", "iad", "sd", "pools", "seg", "phase"):
         if a.phase is None:
             raise SystemExit(f"--phase is required for '{st}' (phases: {phases(cfg)})")
-        dict(generators=stage_generators, adv=stage_adv, sd=stage_sd, pools=stage_pools, seg=stage_seg,
+        dict(generators=stage_generators, adv=stage_adv, iad=stage_iad, sd=stage_sd, pools=stage_pools, seg=stage_seg,
              phase=stage_phase)[st](cfg, a.phase)
     elif st == "collect":
         stage_collect(cfg)

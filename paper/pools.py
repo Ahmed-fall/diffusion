@@ -42,11 +42,32 @@ DEV = os.environ.get("EDGE_DEV", "cuda")
 
 
 # ------------------------------------------------------------------ labels
+def _otsu_1d(vals: np.ndarray, nbins: int = 256) -> float:
+    """1D Otsu threshold; uses skimage when present, exact 256-bin NumPy fallback otherwise."""
+    try:
+        from skimage.filters import threshold_otsu
+        return float(threshold_otsu(vals, nbins=nbins))
+    except ImportError:
+        vmin, vmax = float(vals.min()), float(vals.max())
+        if vmax <= vmin:
+            return vmin
+        counts, edges = np.histogram(vals, bins=nbins, range=(vmin, vmax))
+        counts = counts.astype(np.float64)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        w1 = np.cumsum(counts)
+        w2 = w1[-1] - w1
+        valid = (w1[:-1] > 0) & (w2[:-1] > 0)
+        if not np.any(valid):
+            return vmin
+        csum = np.cumsum(counts * centers)
+        m1 = csum[:-1][valid] / w1[:-1][valid]
+        m2 = (csum[-1] - csum[:-1][valid]) / w2[:-1][valid]
+        var12 = w1[:-1][valid] * w2[:-1][valid] * (m1 - m2) ** 2
+        return float(centers[:-1][valid][int(np.argmax(var12))])
+
+
 def relabel_from_pixels(gen_u8: np.ndarray, bg_u8: np.ndarray, hole: np.ndarray, min_tau=0.06):
     """Crack = pixels inside the hole that the generator made darker than the clean background."""
-    from skimage.filters import threshold_otsu
-    from skimage.measure import label as sk_label
-    from skimage.morphology import disk, opening
     w = np.array([0.299, 0.587, 0.114], np.float32)
     diff = (bg_u8.astype(np.float32) @ w - gen_u8.astype(np.float32) @ w) / 255.0
     inside = hole > 0.5
@@ -54,12 +75,20 @@ def relabel_from_pixels(gen_u8: np.ndarray, bg_u8: np.ndarray, hole: np.ndarray,
     if vals.size < 16 or float(vals.max()) <= min_tau:
         return np.zeros(hole.shape, np.uint8), np.zeros(hole.shape, np.uint8)
     try:
-        tau = max(min_tau, float(threshold_otsu(vals)))
+        tau = max(min_tau, _otsu_1d(vals))
     except ValueError:
         tau = min_tau
     m = (diff > tau) & inside
-    m = opening(m, disk(1)) if m.sum() > 30 else m
-    lab = sk_label(m)
+    try:
+        from skimage.measure import label as sk_label
+        from skimage.morphology import disk, opening
+        m = opening(m, disk(1)) if m.sum() > 30 else m
+        lab = sk_label(m)
+    except ImportError:
+        from scipy.ndimage import binary_opening, label as sp_label
+        disk1 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
+        m = binary_opening(m, structure=disk1) if m.sum() > 30 else m
+        lab, _ = sp_label(m)
     if lab.max():
         sizes = np.bincount(lab.ravel())
         keep = sizes >= 8
@@ -86,7 +115,6 @@ def photometric_cf_sample(
     untouched native pixels I_bg * (1 - r), and gates soft supervision by Euclidean distance
     to the conditioning thin mask so thin-crack precision is preserved without halo thickening.
     """
-    from skimage.filters import threshold_otsu
     lum_rt = bg_rt01 @ LUM_W
     lum_gen = gen01 @ LUM_W
     r = np.clip((lum_rt - lum_gen) / (lum_rt + 0.05), 0.0, r_max) * hole
@@ -101,7 +129,7 @@ def photometric_cf_sample(
         z = np.zeros(hole.shape, np.uint8)
         return (syn_u8, z, z, z) if return_untapered else (syn_u8, z, z)
     try:
-        tau = max(min_tau, float(threshold_otsu(vals)))
+        tau = max(min_tau, _otsu_1d(vals))
     except ValueError:
         tau = min_tau
 

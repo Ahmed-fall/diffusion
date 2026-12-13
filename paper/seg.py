@@ -25,7 +25,6 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from sklearn.metrics import average_precision_score
 
 from . import evalsets
 from .common import (amp_dtype, load_config, load_script, log, make_grad_scaler, manifests_dir, read_manifest_csv,
@@ -136,6 +135,7 @@ def scores(P, Y, thr, ap=True, tol=2):
         rec = (Yf * near_pr).sum().item() / max(Yf.sum().item(), 1.0)
         out[f"f1_tol{tol}"] = float(2 * prec * rec / max(prec + rec, 1e-9))
     if ap:
+        from sklearn.metrics import average_precision_score
         y = Y[:, ::4, ::4].numpy().ravel().astype(np.uint8)
         out["ap"] = float(average_precision_score(y, P[:, ::4, ::4].float().numpy().ravel())) if y.any() else None
     return out

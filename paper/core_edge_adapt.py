@@ -39,7 +39,6 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from scipy.ndimage import distance_transform_edt
-from skimage.filters import threshold_otsu
 
 from . import evalsets
 from .ccic_pretrain import MEAN, STD, classifier

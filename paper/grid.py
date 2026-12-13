@@ -99,6 +99,6 @@ def generators_needed(cfg, pools: list[tuple[str, int, int]]) -> list[tuple[str,
     need = set()
     for name, r, n in pools:
         d = pool_def(cfg, name)
-        if d["source"] in ("student", "control", "sd"):
+        if d["source"] in ("student", "control", "sd", "iad"):
             need.add((d.get("gen", "ours"), r, n))  # controls reuse the run's background pool
     return sorted(need)

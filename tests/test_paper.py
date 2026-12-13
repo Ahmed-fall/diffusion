@@ -319,5 +319,98 @@ class TestCoreEdgePhotometric(unittest.TestCase):
                 self.assertEqual(scale, exp_scale)
 
 
+class TestBreakthroughIADAndVetoUDA(unittest.TestCase):
+    def test_iad_student_forward_hole_support_and_noise_sensitivity(self):
+        import torch
+        from scipy.ndimage import distance_transform_edt
+        from paper.iad_student import IADStudent, iad_render_and_label
+
+        torch.manual_seed(0)
+        net = IADStudent(chs=(16, 32, 48, 64), r_max=0.85).eval()
+        n_params = sum(p.numel() for p in net.parameters())
+        self.assertLess(n_params, 1_000_000)
+
+        x = torch.rand(2, 6, 64, 64)
+        hole = torch.zeros(2, 1, 64, 64)
+        hole[:, :, 16:48, 20:44] = 1.0
+        x[:, 5:6] = hole
+
+        n1 = torch.randn(2, 4, 8, 8)
+        n2 = torch.randn(2, 4, 8, 8)
+        with torch.no_grad():
+            r1 = net(x, n1)
+            r2 = net(x, n2)
+        self.assertEqual(tuple(r1.shape), (2, 1, 64, 64))
+        self.assertTrue(torch.all((r1 >= 0.0) & (r1 <= 0.85)))
+        # Strictly zero attenuation outside hole -> native background untouched
+        self.assertEqual(float(r1[hole == 0].abs().max().item()), 0.0)
+        # Distinct latent noise draws produce distinct crack attenuation profiles
+        self.assertGreater(float((r1 - r2).abs().max().item()), 1e-4)
+
+        bg = np.full((64, 64, 3), 200, np.uint8)
+        rmap = np.zeros((64, 64), np.float32)
+        rmap[16:48, 22:42] = 0.12
+        rmap[16:48, 31:33] = 0.55
+        thin = np.zeros((64, 64), np.uint8)
+        thin[16:48, 31:33] = 1
+        dist = distance_transform_edt(~(thin > 0)).astype(np.float32)
+        syn, soft, hard = iad_render_and_label(bg, rmap, hole[0, 0].numpy(), dist, sigma_d=3.0)
+        np.testing.assert_array_equal(syn[hole[0, 0].numpy() == 0], bg[hole[0, 0].numpy() == 0])
+        self.assertLess(syn[20:44, 31:33].mean(), 120.0)
+        self.assertGreater(soft[20:44, 31:33].mean(), 180.0)
+        self.assertLess(soft[20:44, 22].mean(), 25.0)
+        self.assertEqual(int(hard[20:44, 22].sum()), 0)
+
+    def test_veto_masked_loss_zero_gradient_on_vetoed_pixels(self):
+        import torch
+        import torch.nn.functional as F
+        from paper.breakthrough_probe import build_veto_supervision, masked_bce_dice_loss
+
+        torch.manual_seed(7)
+        logits = torch.randn(2, 1, 32, 32, requires_grad=True)
+        yb = (torch.rand(2, 1, 32, 32) > 0.85).float()
+        wb_ones = torch.ones_like(yb)
+
+        # 1) All-ones weight matches standard BCE + per-image Dice identically
+        loss_vm = masked_bce_dice_loss(logits, yb, wb_ones)
+        p = torch.sigmoid(logits)
+        inter = (p * yb).sum((1, 2, 3))
+        ref_dice = 1.0 - ((2.0 * inter + 1.0) / (p.sum((1, 2, 3)) + yb.sum((1, 2, 3)) + 1.0)).mean()
+        ref_loss = F.binary_cross_entropy_with_logits(logits, yb) + ref_dice
+        self.assertAlmostEqual(float(loss_vm.item()), float(ref_loss.item()), places=5)
+
+        # 2) Vetoed zone (wb == 0) receives identically 0.000000 gradient even with poisoned Y=0 labels
+        logits2 = torch.randn(2, 1, 32, 32, requires_grad=True)
+        wb = torch.ones_like(yb)
+        wb[:, :, 8:20, 10:22] = 0.0
+        yb_poison = yb.clone()
+        yb_poison[:, :, 8:20, 10:22] = 0.0
+        loss2 = masked_bce_dice_loss(logits2, yb_poison, wb)
+        loss2.backward()
+        self.assertEqual(float(logits2.grad[:, :, 8:20, 10:22].abs().max().item()), 0.0)
+        self.assertGreater(float(logits2.grad[:, :, :6, :6].abs().max().item()), 0.0)
+
+        # 3) build_veto_supervision vetoes suspected background cracks while keeping synthetic crack active
+        soft_u8 = np.zeros((32, 32), np.uint8)
+        soft_u8[4:28, 6:8] = 220  # synthetic crack
+        hole = np.zeros((32, 32), np.float32)
+        hole[2:30, 4:10] = 1.0
+        p_src = np.zeros((32, 32), np.float32)
+        p_src[10:24, 24:26] = 0.35  # pre-existing unlabelled target crack elsewhere in patch
+
+        y_p, w_p = build_veto_supervision(soft_u8, hole, p_src, tau_veto=0.03, dilate_px=2, tau_pos=None)
+        self.assertEqual(int(w_p[15, 7]), 255)   # synthetic crack supervised
+        self.assertGreater(int(y_p[15, 7]), 200)
+        self.assertEqual(int(w_p[15, 25]), 0)    # pre-existing real crack vetoed (not forced to 0!)
+        self.assertEqual(int(w_p[2, 16]), 255)   # certified clean target background supervised as 0
+        self.assertEqual(int(y_p[2, 16]), 0)
+
+        y_h, w_h = build_veto_supervision(soft_u8, hole, np.where(p_src > 0, 0.90, 0.0),
+                                          tau_veto=0.03, dilate_px=2, tau_pos=0.80)
+        self.assertEqual(int(w_h[15, 25]), 255)  # high-confidence target crack anchored as positive
+        self.assertEqual(int(y_h[15, 25]), 255)
+        self.assertEqual(int(w_h[15, 23]), 0)    # uncertain boundary around it still vetoed!
+
+
 if __name__ == "__main__":
     unittest.main()
