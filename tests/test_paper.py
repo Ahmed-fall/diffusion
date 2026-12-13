@@ -74,7 +74,7 @@ class TestCommonAndConfigs(unittest.TestCase):
                 os.environ["CUDA_VISIBLE_DEVICES"] = old_cvd
 
     def test_full_and_smoke_plan_no_error(self):
-        for rel in ("configs/paper/full.yaml", "configs/paper/scout.yaml"):
+        for rel in ("configs/paper/full.yaml", "configs/paper/scout.yaml", "configs/paper/core_edge.yaml"):
             cfg = common.load_config(common.ROOT / rel)
             with tempfile.TemporaryDirectory() as td:
                 cfg["work_dir"] = td
@@ -268,6 +268,55 @@ class TestCoreEdgePhotometric(unittest.TestCase):
         # Far out in the dilated halo (dist >= 9 px), spatial taper strongly suppresses soft label
         self.assertLess(soft[20:44, 22].mean(), 20.0)
         self.assertEqual(int(hard[20:44, 22].sum()), 0)
+
+        # Untapered ablation preserves halo darkening while tapered soft_cf suppresses it
+        _, soft_t, _, soft_un = pools.photometric_cf_sample(
+            bg, bg_rt, gen, hole, dist, sigma_d=3.0, return_untapered=True
+        )
+        np.testing.assert_array_equal(soft_t, soft)
+        self.assertGreater(soft_un[20:44, 22].mean(), soft_t[20:44, 22].mean() + 40.0)
+
+    def test_core_edge_config_and_raw_pool_paths(self):
+        from paper import run as prun
+
+        cfg = common.load_config(common.ROOT / "configs/paper/core_edge.yaml")
+        self.assertEqual(cfg["all_phases"], ["4"])
+        d_rgb = grid.pool_def(cfg, "ours_lite")
+        d_cf = grid.pool_def(cfg, "core_edge")
+        d_cf_mask = grid.pool_def(cfg, "core_edge_mask")
+        d_cf_un = grid.pool_def(cfg, "core_edge_untapered")
+        d_cf_taesd = grid.pool_def(cfg, "core_edge_taesd")
+
+        fp_rgb = prun.raw_student_fp(cfg, d_rgb, 0, 50)
+        fp_cf = prun.raw_student_fp(cfg, d_cf, 0, 50)
+        fp_cf_mask = prun.raw_student_fp(cfg, d_cf_mask, 0, 50)
+        fp_cf_un = prun.raw_student_fp(cfg, d_cf_un, 0, 50)
+        fp_cf_taesd = prun.raw_student_fp(cfg, d_cf_taesd, 0, 50)
+
+        # Legacy RGB path stays unchanged; CoRe-Edge gets its own directory and shares raw .npz across label variants
+        self.assertNotIn("photometric_cf", str(fp_rgb))
+        self.assertIn("photometric_cf_s4", str(fp_cf))
+        self.assertNotEqual(fp_rgb, fp_cf)
+        self.assertEqual(fp_cf, fp_cf_mask)
+        self.assertEqual(fp_cf, fp_cf_un)
+        self.assertNotEqual(fp_cf, fp_cf_taesd)
+
+        # Verify load_pool returns scale=255.0 for soft_cf and soft_untapered, and 1.0 for mask
+        with tempfile.TemporaryDirectory() as td:
+            raw_fp = Path(td) / "raw.npz"
+            common.save_npz_atomic(
+                raw_fp,
+                imgs=np.zeros((4, 8, 8, 3), np.uint8),
+                mask=np.ones((4, 8, 8), np.uint8),
+                soft_cf=np.full((4, 8, 8), 128, np.uint8),
+                soft_untapered=np.full((4, 8, 8), 200, np.uint8),
+            )
+            for lab, exp_scale in (("mask", 1.0), ("soft_cf", 255.0), ("soft_untapered", 255.0)):
+                spec_fp = pools.write_spec(Path(td) / f"{lab}.pool.json", raw_fp, label=lab, n=3)
+                xs, ys, scale = pools.load_pool(spec_fp)
+                self.assertEqual(len(xs), 3)
+                self.assertEqual(len(ys), 3)
+                self.assertEqual(scale, exp_scale)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ import pandas as pd
 import torch
 
 from .common import load_config, load_script, log, read_json, work_dir
-from .pools import load_pool, resolve_indices
+from .pools import SOFT_LABELS, load_pool, resolve_indices
 
 MAX_IMGS = 300
 
@@ -74,7 +74,7 @@ def pool_metrics(cfg, spec_fp, scorer: _QualityScorer, s11) -> dict:
     z = np.load(spec["raw"])
     idx = resolve_indices(spec, z)[:MAX_IMGS]
     imgs, lab = z["imgs"][idx], z[spec.get("label", "mask")][idx]
-    lab = (lab > (127 if spec.get("label") == "soft" else 0)).astype(np.uint8)
+    lab = (lab > (127 if spec.get("label") in SOFT_LABELS else 0)).astype(np.uint8)
     t = lambda a: torch.from_numpy(a).permute(0, 3, 1, 2).contiguous()
     scores = scorer.score(t(imgs[:, ::2, ::2].copy()), t(_crops(imgs, lab, s11)))
     lv = z["lapvar"][idx] if "lapvar" in z.files else np.array([np.nan])

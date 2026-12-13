@@ -1,0 +1,162 @@
+# Phase 4: 5-replicate evaluation of CoRe-Edge (post-G2 synthesis & supervision recipe).
+# Keeps configs/paper/full.yaml 100% frozen as preregistered and reuses experiments/paper
+# (all 15 'ours' generators, 15 SD-LoRA pools, CCIC encoders, and cached Phase 1-3 seg runs).
+#
+#   python -m paper.run phase --phase 4 --config configs/paper/core_edge.yaml
+
+inherit: full.yaml
+all_phases: ["4"]
+
+pools:
+  defs:
+    # Full CoRe-Edge edge recipe (6 MB 1-step TinyUNet + 1.3 MB CCIC-only TAESD-Lite):
+    #   r = clip((lum(D(z_bg)) - lum(D(z_gen))) / (lum(D(z_bg)) + 0.05), 0, 0.85) * hole
+    #   I_syn = I_bg * (1 - r),   Y_CF = clip(r / (2*tau), 0, 1) * exp(-0.5 * (dist_thin / 4)^2)
+    core_edge:
+      source: student
+      gen: ours
+      decoder: taesd_lite
+      texture: false
+      render: photometric_cf
+      sigma_d: 4.0
+      label: soft_cf
+
+    # Full TAESD decoder variant at N=50 for TOST (+/-0.005 Dice) decoder-equivalence testing
+    core_edge_taesd:
+      source: student
+      gen: ours
+      decoder: taesd
+      texture: false
+      render: photometric_cf
+      sigma_d: 4.0
+      label: soft_cf
+
+    # Factorized ablations at N=50 (share core_edge's raw .npz -> zero extra generation):
+    core_edge_mask:
+      source: student
+      gen: ours
+      decoder: taesd_lite
+      texture: false
+      render: photometric_cf
+      sigma_d: 4.0
+      label: mask
+
+    core_edge_untapered:
+      source: student
+      gen: ours
+      decoder: taesd_lite
+      texture: false
+      render: photometric_cf
+      sigma_d: 4.0
+      label: soft_untapered
+
+phases:
+  "4":
+    arms:
+      # Cached Phase 1-3 baselines & ablations (0 re-runs; included for unified reporting)
+      - {arm: real_strong, n_levels: low}
+      - {arm: ccicenc_strong, encoder: ccic, n_levels: low}
+      - {arm: ours_strong, pool: ours, n_levels: low}
+      - {arm: ours_notex_strong, pool: ours_notex, n_levels: low}
+      - {arm: ours_soft_strong, pool: ours_soft, n_levels: low}
+      - {arm: ours_relabel_strong, pool: ours_relabel, n_levels: low}
+      - {arm: sd_strong, pool: sd, n_levels: low}
+      - {arm: sd_relabel_strong, pool: sd_relabel, n_levels: low}
+      - {arm: ours_lite_strong, pool: ours_lite, n_levels: primary}
+      - {arm: ours_ccicenc_strong, pool: ours, encoder: ccic, n_levels: primary}
+      # New Phase 4 CoRe-Edge arms (450 total seg jobs across 5 replicates x 2 models x 5 seeds)
+      - {arm: core_edge_strong, pool: core_edge, n_levels: low}
+      - {arm: core_edge_ccicenc_strong, pool: core_edge, encoder: ccic, n_levels: low}
+      - {arm: core_edge_taesd_strong, pool: core_edge_taesd, n_levels: primary}
+      - {arm: core_edge_mask_strong, pool: core_edge_mask, n_levels: primary}
+      - {arm: core_edge_untapered_strong, pool: core_edge_untapered, n_levels: primary}
+
+    comparisons:
+      # 1. In-domain CRACK500 vs best control, strong aug, and CCIC encoder pretrain
+      - {name: C1_core_vs_best_ctrl, family: core_primary, a: core_edge_strong, b: best_control,
+         n_levels: low, metric: crack500_test.dice,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C1_core_ccicenc_vs_best_ctrl, family: core_primary, a: core_edge_ccicenc_strong, b: best_control,
+         n_levels: low, metric: crack500_test.dice,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C1_core_vs_real, family: core_primary, a: core_edge_strong, b: real_strong, n_levels: low}
+      - {name: C1_core_ccicenc_vs_ccicenc, family: core_primary, a: core_edge_ccicenc_strong, b: ccicenc_strong,
+         n_levels: low}
+
+      # 2. Head-to-head vs legacy RGB synthesis & Phase 2 label/texture fixes on CRACK500
+      - {name: C2_core_vs_ours, family: core_vs_legacy, a: core_edge_strong, b: ours_strong, n_levels: low}
+      - {name: C2_core_vs_relabel, family: core_vs_legacy, a: core_edge_strong, b: ours_relabel_strong, n_levels: low}
+      - {name: C2_core_vs_soft, family: core_vs_legacy, a: core_edge_strong, b: ours_soft_strong, n_levels: low}
+      - {name: C2_core_vs_notex, family: core_vs_legacy, a: core_edge_strong, b: ours_notex_strong, n_levels: low}
+      - {name: C2_core_ccicenc_vs_ours_ccicenc, family: core_vs_legacy, a: core_edge_ccicenc_strong,
+         b: ours_ccicenc_strong, n_levels: primary}
+
+      # 3. Cross-dataset zero-shot generalization vs best non-generative control
+      - {name: C3_core_vs_ctrl_cfd, family: core_cross_ctrl, a: core_edge_strong, b: best_control,
+         n_levels: low, metric: cfd.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C3_core_vs_ctrl_cracktree200, family: core_cross_ctrl, a: core_edge_strong, b: best_control,
+         n_levels: low, metric: cracktree200.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C3_core_vs_ctrl_ael, family: core_cross_ctrl, a: core_edge_strong, b: best_control,
+         n_levels: low, metric: ael.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C3_core_vs_ctrl_gaps384, family: core_cross_ctrl, a: core_edge_strong, b: best_control,
+         n_levels: low, metric: gaps384.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C3_core_vs_ctrl_deepcrack, family: core_cross_ctrl, a: core_edge_strong, b: best_control,
+         n_levels: low, metric: deepcrack.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C3_core_ccicenc_vs_ctrl_cfd, family: core_cross_ctrl, a: core_edge_ccicenc_strong, b: best_control,
+         n_levels: low, metric: cfd.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C3_core_ccicenc_vs_ctrl_cracktree200, family: core_cross_ctrl, a: core_edge_ccicenc_strong,
+         b: best_control, n_levels: low, metric: cracktree200.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C3_core_ccicenc_vs_ctrl_ael, family: core_cross_ctrl, a: core_edge_ccicenc_strong, b: best_control,
+         n_levels: low, metric: ael.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C3_core_ccicenc_vs_ctrl_gaps384, family: core_cross_ctrl, a: core_edge_ccicenc_strong, b: best_control,
+         n_levels: low, metric: gaps384.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+      - {name: C3_core_ccicenc_vs_ctrl_deepcrack, family: core_cross_ctrl, a: core_edge_ccicenc_strong,
+         b: best_control, n_levels: low, metric: deepcrack.f1_tol2,
+         controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}
+
+      # 4. Thin-vs-thick cross-dataset check against binary Otsu relabeling (resolves CFD halo drop)
+      - {name: C4_core_vs_relabel_cfd, family: core_thin_fix, a: core_edge_strong, b: ours_relabel_strong,
+         n_levels: low, metric: cfd.f1_tol2}
+      - {name: C4_core_vs_relabel_cracktree200, family: core_thin_fix, a: core_edge_strong, b: ours_relabel_strong,
+         n_levels: low, metric: cracktree200.f1_tol2}
+      - {name: C4_core_vs_relabel_ael, family: core_thin_fix, a: core_edge_strong, b: ours_relabel_strong,
+         n_levels: low, metric: ael.f1_tol2}
+      - {name: C4_core_vs_relabel_gaps384, family: core_thin_fix, a: core_edge_strong, b: ours_relabel_strong,
+         n_levels: low, metric: gaps384.f1_tol2}
+      - {name: C4_core_vs_relabel_deepcrack, family: core_thin_fix, a: core_edge_strong, b: ours_relabel_strong,
+         n_levels: low, metric: deepcrack.f1_tol2}
+
+      # 5. Pareto head-to-head against 1.07 GB 30-step Stable Diffusion v1.5 + LoRA
+      - {name: C5_core_vs_sd, family: core_vs_sd, a: core_edge_strong, b: sd_strong, n_levels: low}
+      - {name: C5_core_vs_sd_relabel, family: core_vs_sd, a: core_edge_strong, b: sd_relabel_strong, n_levels: low}
+      - {name: C5_core_ccicenc_vs_sd_relabel, family: core_vs_sd, a: core_edge_ccicenc_strong, b: sd_relabel_strong,
+         n_levels: low}
+      - {name: C5_core_vs_sd_relabel_cfd, family: core_vs_sd, a: core_edge_strong, b: sd_relabel_strong,
+         n_levels: low, metric: cfd.f1_tol2}
+      - {name: C5_core_vs_sd_relabel_deepcrack, family: core_vs_sd, a: core_edge_strong, b: sd_relabel_strong,
+         n_levels: low, metric: deepcrack.f1_tol2}
+
+      # 6. Factorized component ablations at N=50 (rendering vs Y_CF vs spatial taper)
+      - {name: A1_photometric_vs_rgb, family: core_ablation, a: core_edge_mask_strong, b: ours_lite_strong,
+         n_levels: primary}
+      - {name: A2_soft_cf_vs_mask, family: core_ablation, a: core_edge_strong, b: core_edge_mask_strong,
+         n_levels: primary}
+      - {name: A3_taper_vs_untapered_crack500, family: core_ablation, a: core_edge_strong,
+         b: core_edge_untapered_strong, n_levels: primary}
+      - {name: A3_taper_vs_untapered_cfd, family: core_ablation, a: core_edge_strong,
+         b: core_edge_untapered_strong, n_levels: primary, metric: cfd.f1_tol2}
+      - {name: A3_taper_vs_untapered_deepcrack, family: core_ablation, a: core_edge_strong,
+         b: core_edge_untapered_strong, n_levels: primary, metric: deepcrack.f1_tol2}
+
+      # 7. TOST equivalence of CCIC-only TAESD-Lite vs full TAESD under CoRe-Edge
+      - {name: E_core_taesd_lite_equivalence, family: core_equivalence, type: equivalence, margin: 0.005,
+         a: core_edge_strong, b: core_edge_taesd_strong, n_levels: primary}

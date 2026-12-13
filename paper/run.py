@@ -40,9 +40,17 @@ def _bgc_suffix(d: dict) -> str:
     return f"_bgc{int(round(float(bgf) * 100))}" if bgf is not None else ""
 
 
+def _render_suffix(d: dict) -> str:
+    render = d.get("render", "rgb")
+    if render == "rgb":
+        return ""
+    sig = float(d.get("sigma_d", 4.0))
+    return f"_{render}_s{sig:g}"
+
+
 def raw_student_fp(cfg, d: dict, rep: int, n: int) -> Path:
     key = (f"{d.get('gen', 'ours')}_{d.get('decoder', 'taesd')}_{d.get('student', 'base')}"
-           f"_tex{int(d.get('texture', True))}_{d['raw_n']}{_bgc_suffix(d)}")
+           f"_tex{int(d.get('texture', True))}_{d['raw_n']}{_bgc_suffix(d)}{_render_suffix(d)}")
     return work_dir(cfg) / "pools" / "raw" / key / f"rep{rep}_N{n}.npz"
 
 
@@ -64,7 +72,8 @@ def build_pool(cfg, name: str, rep: int, n: int) -> Path:
         raw = raw_student_fp(cfg, d, rep, n)
         student_raw_pool(gdir, raw, d["raw_n"], seed, decoder=d.get("decoder", "taesd"),
                          texture=bool(d.get("texture", True)), student_ckpt=ck,
-                         bg_ccic_frac=bg_ccic_frac, lite_ckpt=cfg["pools"].get("taesd_lite_ckpt"))
+                         bg_ccic_frac=bg_ccic_frac, lite_ckpt=cfg["pools"].get("taesd_lite_ckpt"),
+                         render=d.get("render", "rgb"), sigma_d=float(d.get("sigma_d", 4.0)))
         if d["select"] == "utility_drop":
             from .seg import ckpt_path
             from .utility import score_raw_pool

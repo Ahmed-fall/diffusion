@@ -47,60 +47,8 @@ from .common import (PowerMeter, ROOT, amp_dtype, load_config, load_script, log,
                      read_json, read_manifest_csv, read_mask_256, read_rgb_256, read_square_256, save_npz_atomic,
                      set_seed, work_dir, write_json)
 from .generator import gen_dir
-from .pools import DEV, load_decoder, load_student, sample_bg_indices
+from .pools import DEV, LUM_W, load_decoder, load_student, photometric_cf_sample, sample_bg_indices
 from .seg import build_net, best_threshold, predict, scores
-
-LUM_W = np.array([0.299, 0.587, 0.114], np.float32)
-
-
-# ---------------------------------------------------------- core algorithm
-def photometric_cf_sample(
-    bg_u8: np.ndarray,
-    bg_rt01: np.ndarray,
-    gen01: np.ndarray,
-    hole: np.ndarray,
-    dist_thin: np.ndarray,
-    r_max: float = 0.85,
-    min_tau: float = 0.06,
-    sigma_d: float = 4.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Counterfactual decoded-pair photometric rendering + spatially-gated soft label.
-
-    Args:
-      bg_u8:     uint8 [H,W,3] untouched native background patch
-      bg_rt01:   float32 [H,W,3] in [0,1] decoder round-trip D(z_bg)
-      gen01:     float32 [H,W,3] in [0,1] decoder output D(z_gen)
-      hole:      float32 [H,W] feathered hole mask in [0,1]
-      dist_thin: float32 [H,W] Euclidean pixel distance to input thin crack mask
-
-    Returns:
-      syn_u8:    uint8 [H,W,3] texture-preserving photometric composite
-      soft_u8:   uint8 [H,W]   spatially-gated counterfactual soft label (0..255)
-      hard_u8:   uint8 [H,W]   binary counterfactual label (0/1) for diagnostics
-    """
-    lum_rt = bg_rt01 @ LUM_W
-    lum_gen = gen01 @ LUM_W
-    r = np.clip((lum_rt - lum_gen) / (lum_rt + 0.05), 0.0, r_max) * hole
-
-    bg01 = bg_u8.astype(np.float32) / 255.0
-    syn01 = np.clip(bg01 * (1.0 - r[..., None]), 0.0, 1.0)
-    syn_u8 = np.clip(np.rint(syn01 * 255.0), 0, 255).astype(np.uint8)
-
-    inside = hole > 0.5
-    vals = r[inside]
-    if vals.size < 16 or float(vals.max()) <= min_tau:
-        z = np.zeros(hole.shape, np.uint8)
-        return syn_u8, z, z
-    try:
-        tau = max(min_tau, float(threshold_otsu(vals)))
-    except ValueError:
-        tau = min_tau
-
-    w_spatial = np.exp(-0.5 * (dist_thin / float(sigma_d)) ** 2).astype(np.float32)
-    soft = np.clip(r / (2.0 * tau), 0.0, 1.0) * w_spatial * inside
-    hard = ((r > tau) & (dist_thin <= 2.0 * float(sigma_d)) & inside).astype(np.uint8)
-    soft_u8 = np.clip(np.rint(soft * 255.0), 0, 255).astype(np.uint8)
-    return syn_u8, soft_u8, hard
 
 
 def save_visual_grid(out_fp: Path, rows: list[tuple[np.ndarray, ...]]):
