@@ -127,12 +127,14 @@ def stage_adv(cfg, phase):
 def stage_sd(cfg, phase):
     from .sd_baseline import sd_raw_fp
     arms = grid.phase_arms(cfg, phase)
-    cmds = []
+    cmds, seen = [], set()
     for name, r, n in grid.pools_needed(cfg, arms):
         d = grid.pool_def(cfg, name)
         if d["source"] == "sd":
-            if sd_raw_fp(cfg, d, r, n).exists():
+            fp = sd_raw_fp(cfg, d, r, n)
+            if fp in seen or fp.exists():
                 continue
+            seen.add(fp)
             cmds.append([sys.executable, "-m", "paper.sd_baseline", "--config", cfg["_path"],
                          "--rep", str(r), "--n", str(n), "--pool_def", json.dumps(d)])
     if not cmds:

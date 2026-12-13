@@ -242,5 +242,33 @@ class TestBootstrapExtractors(unittest.TestCase):
             self.assertTrue((td / "crack500/test/masks/20160303_093537_1_1.png").exists())
 
 
+class TestCoreEdgePhotometric(unittest.TestCase):
+    def test_photometric_cf_cancels_decoder_bias_and_suppresses_halo(self):
+        from scipy.ndimage import distance_transform_edt
+        from paper.core_edge_adapt import photometric_cf_sample
+
+        bg = np.full((64, 64, 3), 180, np.uint8)
+        # Simulate decoder bias (+15 brightness shift in both bg_rt and gen) + dark crack on thin line + faint halo
+        bg_rt = np.full((64, 64, 3), 195 / 255.0, np.float32)
+        gen = bg_rt.copy()
+        thin = np.zeros((64, 64), np.uint8)
+        thin[16:48, 31:33] = 1
+        hole = np.zeros((64, 64), np.float32)
+        hole[12:52, 20:44] = 1.0
+        gen[16:48, 22:42] -= 0.12  # wide halo darkening
+        gen[16:48, 31:33] -= 0.45  # strong crack on thin trajectory
+        dist = distance_transform_edt(~(thin > 0)).astype(np.float32)
+
+        syn, soft, hard = photometric_cf_sample(bg, bg_rt, gen, hole, dist, sigma_d=3.0)
+        # Outside hole must be bit-identical to native bg (zero seam, zero decoder bias)
+        np.testing.assert_array_equal(syn[hole == 0], bg[hole == 0])
+        # On thin crack, syn is darkened and soft label is high
+        self.assertLess(syn[20:44, 31:33].mean(), 130.0)
+        self.assertGreater(soft[20:44, 31:33].mean(), 180.0)
+        # Far out in the dilated halo (dist >= 9 px), spatial taper strongly suppresses soft label
+        self.assertLess(soft[20:44, 22].mean(), 20.0)
+        self.assertEqual(int(hard[20:44, 22].sum()), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

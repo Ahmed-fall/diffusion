@@ -94,12 +94,15 @@ def main_subprocess(cfg_path: str, rep: int, n: int, pdef: dict):
 
     cfg = load_config(cfg_path)
     sc = cfg["sd"]
+    out_fp = sd_raw_fp(cfg, pdef, rep, n)
+    if out_fp.exists():
+        log(f"[sd] rep{rep} N{n}: cached at {out_fp}, skipping")
+        return
     dev = "cuda"
     set_seed(1000 + rep)
     pipe = _load_pipe(sc, dev)
     s11 = load_script("11_train_inpaint_and_distill.py", "s11_sd")
     s12 = load_script("12_rejection_gate_and_dsyn.py", "s12_gate")
-    out_fp = sd_raw_fp(cfg, pdef, rep, n)
     res = int(sc.get("res", 512))
     unet, vae = pipe.unet, pipe.vae
     vae.requires_grad_(False)
