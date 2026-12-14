@@ -12,7 +12,10 @@ both backbones (mobilenetv3_unet, resnet18_unet), and all 5 external benchmarks
 
   Target-adaptation arms (zero target labels; 50% source real + 25% source syn + 25% target pool):
     - target_pseudo                 (strong self-training UDA using source_core_edge_ccicenc scorer)
+    - target_pseudo_conf            (confidence-filtered PU self-training: ignore uncertain band W=0)
     - target_unvetoed               (exact causal ablation: identical to target_vm_core_edge with W=1)
+    - target_vm_negonly             (vetoed clean target backgrounds only, zero synthetic cracks)
+    - target_vm_cutpaste            (cut-paste source cracks onto target patches + identical veto W)
     - target_vm_core_edge           (CoRe-Edge + calibrated pixelwise veto mask W_pure)
     - target_vm_iad                 (VAE-free IAD-Coupled + calibrated pixelwise veto mask W_pure)
 
@@ -34,10 +37,10 @@ import torch
 from PIL import Image
 
 from . import evalsets, grid, stats
-from .breakthrough_probe import (build_vm_target_pool, ensure_source_scorer, harvest_veto_target_patches,
-                                 train_and_eval_vm)
-from .common import (load_config, log, manifests_dir, read_json, read_manifest_csv, read_mask_256, read_rgb_256,
-                     save_npz_atomic, work_dir, write_json)
+from .breakthrough_probe import (build_veto_supervision, build_vm_target_pool, ensure_source_scorer,
+                                 harvest_veto_target_patches, train_and_eval_vm)
+from .common import (load_config, load_script, log, manifests_dir, read_json, read_manifest_csv, read_mask_256,
+                     read_rgb_256, save_npz_atomic, work_dir, write_json)
 from .core_edge_adapt import get_target_split, train_and_eval
 from .generator import gen_dir
 from .iad_student import train_iad
@@ -54,7 +57,10 @@ SOURCE_ARMS = [
 ]
 TARGET_ARMS = [
     ("target_pseudo", "ccic", "core_edge", "pseudo"),
+    ("target_pseudo_conf", "ccic", "core_edge", "pseudo_conf"),
     ("target_unvetoed", "ccic", "core_edge", "unvetoed"),
+    ("target_vm_negonly", "ccic", "core_edge", "vm_negonly"),
+    ("target_vm_cutpaste", "ccic", "core_edge", "vm_cutpaste"),
     ("target_vm_core_edge", "ccic", "core_edge", "vm_core"),
     ("target_vm_iad", "ccic", "iad_cpl", "vm_iad"),
 ]
@@ -71,21 +77,114 @@ def job_result_fp(root: Path, job: dict) -> Path:
 
 
 @torch.no_grad()
-def _build_pseudo_pool_from_scorer(cfg: dict, scorer_ck_fp: Path, adapt_pairs: list[tuple[Path, Path]], out_fp: Path):
-    """Self-training UDA pool using the replicate's strong source_core_edge_ccicenc scorer."""
-    if out_fp.exists():
+def _build_pseudo_pool_from_scorer(cfg: dict, scorer_ck_fp: Path, adapt_pairs: list[tuple[Path, Path]], out_fp: Path,
+                                   conf_out_fp: Path | None = None, tau_veto: float = 0.20, dilate_px: int = 4,
+                                   tau_pos: float = 0.80):
+    """Build standard self-training UDA pool + confidence-filtered PU self-training pool."""
+    need_std = not out_fp.exists()
+    need_conf = conf_out_fp is not None and not conf_out_fp.exists()
+    if not (need_std or need_conf):
         return
     ck = torch.load(scorer_ck_fp, map_location="cpu", weights_only=False)
     net = build_net(ck["model"], ck["encoder"], cfg).to("cuda")
     net.load_state_dict(ck["state"])
     net.eval()
     xs = np.stack([read_rgb_256(ip) for ip, _ in adapt_pairs])
-    P = predict(net, torch.from_numpy(xs))
-    ys = (P >= float(ck["thr"])).to(torch.uint8).numpy() * 255
-    ws = np.full_like(ys, 255)
-    save_npz_atomic(out_fp, imgs=xs, y_pure=ys, w_pure=ws)
+    P = predict(net, torch.from_numpy(xs)).float().numpy()
+    if need_std:
+        ys = (P >= float(ck["thr"])).astype(np.uint8) * 255
+        ws = np.full_like(ys, 255)
+        save_npz_atomic(out_fp, imgs=xs, y_pure=ys, w_pure=ws)
+    if need_conf:
+        yc, wc = build_pseudo_conf_arrays(P, tau_veto=tau_veto, dilate_px=dilate_px, tau_pos=tau_pos)
+        save_npz_atomic(conf_out_fp, imgs=xs, y_pure=yc, w_pure=wc)
     del net
     torch.cuda.empty_cache()
+
+
+def build_pseudo_conf_arrays(
+    p_src_batch: np.ndarray,
+    tau_veto: float = 0.20,
+    dilate_px: int = 4,
+    tau_pos: float = 0.80,
+    max_veto_quantile: float = 0.90,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Confidence-filtered self-training: Y=1 at P>=tau_pos, Y=0 outside dilated veto, W=0 in between."""
+    zero_u8 = np.zeros(p_src_batch.shape[1:], np.uint8)
+    zero_hole = np.zeros(p_src_batch.shape[1:], np.float32)
+    ys, ws = [], []
+    for p in p_src_batch:
+        y, w = build_veto_supervision(
+            zero_u8, zero_hole, p.astype(np.float32),
+            tau_veto=tau_veto, dilate_px=dilate_px, tau_pos=tau_pos,
+            max_veto_quantile=max_veto_quantile,
+        )
+        ys.append(y); ws.append(w)
+    return np.stack(ys), np.stack(ws)
+
+
+def build_vm_negonly_pool(
+    bg_imgs_u8: np.ndarray,
+    bg_psrc: np.ndarray,
+    out_fp: Path,
+    tau_veto: float = 0.20,
+    dilate_px: int = 4,
+    max_veto_quantile: float = 0.90,
+):
+    """Vetoed clean target backgrounds only (Y=0 on clean surface, W=0 on suspected cracks, zero syn cracks)."""
+    if out_fp.exists():
+        return
+    zero_u8 = np.zeros(bg_imgs_u8.shape[1:3], np.uint8)
+    zero_hole = np.zeros(bg_imgs_u8.shape[1:3], np.float32)
+    ys, ws = [], []
+    for p in bg_psrc:
+        y, w = build_veto_supervision(
+            zero_u8, zero_hole, p.astype(np.float32),
+            tau_veto=tau_veto, dilate_px=dilate_px, tau_pos=None,
+            max_veto_quantile=max_veto_quantile,
+        )
+        ys.append(y); ws.append(w)
+    save_npz_atomic(out_fp, imgs=bg_imgs_u8.astype(np.uint8), y_pure=np.stack(ys), w_pure=np.stack(ws))
+
+
+def build_vm_cutpaste_pool(
+    real_x: np.ndarray,
+    real_y: np.ndarray,
+    bg_imgs_u8: np.ndarray,
+    bg_psrc: np.ndarray,
+    out_fp: Path,
+    n_samples: int,
+    seed: int,
+    tau_veto: float = 0.20,
+    dilate_px: int = 4,
+    max_veto_quantile: float = 0.90,
+):
+    """Cut-paste source cracks onto harvested target patches with the exact same pixelwise veto mask."""
+    if out_fp.exists():
+        return
+    s28 = load_script("28_seg_shootout.py", "s28_seg")
+    rng = np.random.default_rng(seed)
+    xs, ys, ws = [], [], []
+    for _ in range(n_samples):
+        kb = int(rng.integers(len(bg_imgs_u8)))
+        bg = bg_imgs_u8[kb]
+        ps = bg_psrc[kb].astype(np.float32)
+        if rng.random() < 0.5:
+            bg = bg[:, ::-1].copy()
+            ps = ps[:, ::-1].copy()
+        kr = int(rng.integers(len(real_x)))
+        im, mk = real_x[kr], real_y[kr]
+        if rng.random() < 0.5:
+            im, mk = im[:, ::-1].copy(), mk[:, ::-1].copy()
+        syn_u8, mk_out = s28.cutpaste_pair(im, mk, bg)
+        mk_u8 = (mk_out > 0).astype(np.uint8)
+        y_u8, w_u8 = build_veto_supervision(
+            mk_u8 * 255, mk_u8.astype(np.float32), ps,
+            tau_veto=tau_veto, dilate_px=dilate_px, tau_pos=None,
+            max_veto_quantile=max_veto_quantile,
+        )
+        xs.append(syn_u8); ys.append(y_u8); ws.append(w_u8)
+    save_npz_atomic(out_fp, imgs=np.stack(xs), y_pure=np.stack(ys), w_pure=np.stack(ws))
 
 
 def _ensure_heldout_target_eval(cfg: dict, root: Path, target: str) -> tuple[list[tuple[Path, Path]], Path]:
@@ -145,8 +244,10 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], n_pool
 
         vx, vy = evalsets.load(cfg, f"val_rep{rep}")
         tr_df = read_manifest_csv(manifests_dir(cfg) / f"rep{rep}" / f"train_N{n}.csv")
-        rx = torch.from_numpy(np.stack([read_rgb_256(p) for p in tr_df["filepath"]]))
-        ry = torch.from_numpy(np.stack([read_mask_256(p) for p in tr_df["mask_filepath"]]))
+        rx_np = np.stack([read_rgb_256(p) for p in tr_df["filepath"]])
+        ry_np = np.stack([read_mask_256(p) for p in tr_df["mask_filepath"]])
+        rx = torch.from_numpy(rx_np)
+        ry = torch.from_numpy(ry_np)
 
         scorer_ck = ensure_source_scorer(
             cfg, root, rep, n, rx, ry, torch.from_numpy(vx), torch.from_numpy(vy), src_cf_pool
@@ -157,27 +258,34 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], n_pool
                 cfg, scorer_ck, tgt, adapt_by_tgt[tgt], root / "veto_bgs" / f"rep{rep}"
             )
             audit_rows.append(dict(rep=rep, n=n, **vmeta))
+            pdir = root / "pools" / f"rep{rep}_N{n}"
+            tv, dp, tp = float(vmeta["tau_veto"]), int(vmeta["dilate_px"]), float(vmeta["tau_pos"])
 
-            # 1) Strong self-training pseudo pool
-            ps_fp = root / "pools" / f"rep{rep}_N{n}" / f"{tgt}_pseudo.npz"
-            _build_pseudo_pool_from_scorer(cfg, scorer_ck, adapt_by_tgt[tgt], ps_fp)
-
-            # 2) CoRe-Edge target pool (used by both target_vm_core_edge and W=1 target_unvetoed)
-            vm_cf_fp = root / "pools" / f"rep{rep}_N{n}" / f"{tgt}_vm_core_edge.npz"
-            build_vm_target_pool(
-                gdir, bgs, psrc, vm_cf_fp, n_pool, seed=900 + 100 * rep + n,
-                generator_kind="core_edge", sigma_d=sigma_d,
-                tau_veto=float(vmeta["tau_veto"]), dilate_px=int(vmeta["dilate_px"]),
-                tau_pos=float(vmeta["tau_pos"]),
+            # 1) Strong self-training pseudo pool + confidence-filtered PU self-training pool
+            _build_pseudo_pool_from_scorer(
+                cfg, scorer_ck, adapt_by_tgt[tgt], pdir / f"{tgt}_pseudo.npz",
+                conf_out_fp=pdir / f"{tgt}_pseudo_conf.npz", tau_veto=tv, dilate_px=dp, tau_pos=tp,
             )
 
-            # 3) VAE-free IAD-Coupled target pool
-            vm_iad_fp = root / "pools" / f"rep{rep}_N{n}" / f"{tgt}_vm_iad.npz"
+            # 2) Vetoed clean target backgrounds only (no synthetic cracks)
+            build_vm_negonly_pool(bgs, psrc, pdir / f"{tgt}_vm_negonly.npz", tau_veto=tv, dilate_px=dp)
+
+            # 3) Cut-paste source cracks onto target patches + identical veto mask
+            build_vm_cutpaste_pool(
+                rx_np, ry_np, bgs, psrc, pdir / f"{tgt}_vm_cutpaste.npz",
+                n_samples=n_pool, seed=910 + 100 * rep + n, tau_veto=tv, dilate_px=dp,
+            )
+
+            # 4) CoRe-Edge target pool (used by both target_vm_core_edge and W=1 target_unvetoed)
             build_vm_target_pool(
-                gdir, bgs, psrc, vm_iad_fp, n_pool, seed=950 + 100 * rep + n,
-                generator_kind="iad", sigma_d=sigma_d,
-                tau_veto=float(vmeta["tau_veto"]), dilate_px=int(vmeta["dilate_px"]),
-                tau_pos=float(vmeta["tau_pos"]), coupled=True,
+                gdir, bgs, psrc, pdir / f"{tgt}_vm_core_edge.npz", n_pool, seed=900 + 100 * rep + n,
+                generator_kind="core_edge", sigma_d=sigma_d, tau_veto=tv, dilate_px=dp, tau_pos=tp,
+            )
+
+            # 5) VAE-free IAD-Coupled target pool
+            build_vm_target_pool(
+                gdir, bgs, psrc, pdir / f"{tgt}_vm_iad.npz", n_pool, seed=950 + 100 * rep + n,
+                generator_kind="iad", sigma_d=sigma_d, tau_veto=tv, dilate_px=dp, tau_pos=tp, coupled=True,
             )
             _ = iad_spec  # ensured present for worker runs
 
@@ -253,6 +361,15 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
                 if tk == "pseudo":
                     z = np.load(pdir / f"{tgt}_pseudo.npz")
                     cur_tpool = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+                elif tk == "pseudo_conf":
+                    z = np.load(pdir / f"{tgt}_pseudo_conf.npz")
+                    cur_tpool = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+                elif tk == "vm_negonly":
+                    z = np.load(pdir / f"{tgt}_vm_negonly.npz")
+                    cur_tpool = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+                elif tk == "vm_cutpaste":
+                    z = np.load(pdir / f"{tgt}_vm_cutpaste.npz")
+                    cur_tpool = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
                 elif tk == "unvetoed":
                     z = np.load(pdir / f"{tgt}_vm_core_edge.npz")
                     w_ones = np.full_like(z["w_pure"], 255)
@@ -299,6 +416,12 @@ def stage_report(cfg: dict, targets: list[str], n: int = 50, B: int = 10000) -> 
         ("V4_vm_iad_vs_source_iad", "vm_target", "target_vm_iad", "source_iad_cpl_ccicenc"),
         ("V5_vm_iad_vs_pseudo", "vm_target", "target_vm_iad", "target_pseudo"),
         ("V6_vm_iad_vs_unvetoed", "vm_ablation", "target_vm_iad", "target_unvetoed"),
+        ("V7_vm_core_vs_cutpaste", "vm_controls", "target_vm_core_edge", "target_vm_cutpaste"),
+        ("V8_vm_core_vs_negonly", "vm_controls", "target_vm_core_edge", "target_vm_negonly"),
+        ("V9_vm_core_vs_pseudo_conf", "vm_controls", "target_vm_core_edge", "target_pseudo_conf"),
+        ("V10_vm_iad_vs_cutpaste", "vm_controls", "target_vm_iad", "target_vm_cutpaste"),
+        ("V11_vm_iad_vs_negonly", "vm_controls", "target_vm_iad", "target_vm_negonly"),
+        ("V12_vm_iad_vs_pseudo_conf", "vm_controls", "target_vm_iad", "target_pseudo_conf"),
     ]
     ret_specs = [
         ("R1_vm_core_c5_retention", "vm_retention", "target_vm_core_edge", "source_core_edge_ccicenc"),
@@ -435,6 +558,9 @@ def stage_report_ext(cfg: dict, targets: list[str], n: int = 50, B: int = 10000,
     pairs += [(a, b) for a, b in [("target_vm_core_edge", "target_vm_cutpaste"),
                                   ("target_vm_core_edge", "target_vm_negonly"),
                                   ("target_vm_core_edge", "target_pseudo_conf"),
+                                  ("target_vm_iad", "target_vm_cutpaste"),
+                                  ("target_vm_iad", "target_vm_negonly"),
+                                  ("target_vm_iad", "target_pseudo_conf"),
                                   ("target_vm_core_edge", "target_vm_procedural")]
               if b in set(wide.arm)]
     rows = []
@@ -482,6 +608,7 @@ def stage_run(cfg: dict, reps: list[int], n: int, seeds: list[int], models: list
                       total=len(jobs),
                       cfg_env={"PAPER_EVAL_BATCH": cfg["seg"].get("eval_batch", 64)})
     stage_report(cfg, targets, n=n, B=int(cfg.get("stats", {}).get("bootstrap", 10000)))
+    stage_report_ext(cfg, targets, n=n, B=int(cfg.get("stats", {}).get("bootstrap", 10000)))
     write_json(root / "last_run.json", dict(seconds=round(time.time() - t0, 1), finished=time.ctime(),
                                             reps=reps, n=n, seeds=seeds, targets=targets))
     log(f"[vm-eval] finished in {(time.time() - t0) / 60:.1f} min")

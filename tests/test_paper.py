@@ -441,9 +441,29 @@ class TestBreakthroughIADAndVetoUDA(unittest.TestCase):
         jobs = vme.build_jobs(cfg, reps=[0, 1, 2, 3, 4], n=50, seeds=[0, 1, 2, 3, 4],
                               models=["mobilenetv3_unet", "resnet18_unet"],
                               targets=vme.DEFAULT_TARGETS)
-        # 4 source arms * 5*2*5 (200) + 4 target arms * 5 targets * 5*2*5 (1000) = 1200
-        self.assertEqual(len(jobs), 1200)
-        self.assertEqual(len({j["name"] for j in jobs}), 1200)
+        # 4 source arms * 5*2*5 (200) + 7 target arms * 5 targets * 5*2*5 (1750) = 1950
+        self.assertEqual(len(jobs), 1950)
+        self.assertEqual(len({j["name"] for j in jobs}), 1950)
+
+        # Verify confidence-filtered pseudo & vetoed negonly supervision masks
+        p_batch = np.zeros((2, 32, 32), np.float32)
+        p_batch[:, 8:24, 15:17] = 0.90   # high-confidence crack
+        p_batch[:, 8:24, 13:15] = 0.45   # uncertain crack edge
+        yc, wc = vme.build_pseudo_conf_arrays(p_batch, tau_veto=0.20, dilate_px=1, tau_pos=0.80)
+        self.assertEqual(int(yc[0, 16, 16]), 255)
+        self.assertEqual(int(wc[0, 16, 16]), 255)  # high-conf positive active
+        self.assertEqual(int(wc[0, 16, 14]), 0)    # uncertain band ignore-masked
+        self.assertEqual(int(yc[0, 2, 2]), 0)
+        self.assertEqual(int(wc[0, 2, 2]), 255)    # certified clean background active
+
+        with tempfile.TemporaryDirectory() as td:
+            neg_fp = Path(td) / "neg.npz"
+            bgs = np.full((2, 32, 32, 3), 120, np.uint8)
+            vme.build_vm_negonly_pool(bgs, p_batch, neg_fp, tau_veto=0.20, dilate_px=1)
+            zn = np.load(neg_fp)
+            self.assertEqual(int(zn["y_pure"].max()), 0)     # zero injected cracks
+            self.assertEqual(int(zn["w_pure"][0, 16, 16]), 0)  # suspected crack vetoed
+            self.assertEqual(int(zn["w_pure"][0, 2, 2]), 255)  # clean target surface active
 
         # Synthetic 5-rep report test verifying Holm + paired comparisons + Markdown output
         with tempfile.TemporaryDirectory() as td:
