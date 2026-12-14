@@ -390,6 +390,77 @@ def stage_report(cfg: dict, targets: list[str], n: int = 50, B: int = 10000) -> 
     return rep_fp
 
 
+def stage_report_ext(cfg: dict, targets: list[str], n: int = 50, B: int = 10000,
+                     dev_reps: tuple[int, ...] = (0,)) -> Path:
+    """Supplementary analysis (no retraining), labelled as such in the report.
+
+    * threshold-free AP next to F1@tol2 (is the gain calibration or features?)
+    * sensitivity: excludes the development replicate(s) used while designing VM-UDA v2
+    * pooled endpoint: per (arm, rep, model, seed) mean over the external targets
+    """
+    root = vm_root(cfg)
+    long_rows = []
+    for fp in sorted((root / "results").glob("*/*.json")):
+        r = read_json(fp)
+        m = r["meta"]
+        for ds, sc in r["test"].items():
+            if ds == "crack500_test" or ds not in targets:
+                continue
+            long_rows.append(dict(arm=m["arm"], rep=int(m["rep"]), n=int(m["n"]), model=m["model"],
+                                  seed=int(m["seed"]), target=ds, f1_tol2=float(sc["f1_tol2"]),
+                                  ap=float(sc["ap"]) if sc.get("ap") is not None else np.nan))
+    lg = pd.DataFrame(long_rows)
+    if lg.empty:
+        log("[vm-eval] no results for report_ext")
+        return root
+    key = ["arm", "rep", "n", "model", "seed"]
+    wide = lg.pivot_table(index=key, columns="target", values=["f1_tol2", "ap"]).reset_index()
+    wide.columns = [c[0] if not c[1] else f"{c[1]}.{c[0]}" for c in wide.columns]
+    # pooled only where an arm has all targets for that (rep, model, seed)
+    for met in ("f1_tol2", "ap"):
+        cols = [f"{t}.{met}" for t in targets if f"{t}.{met}" in wide.columns]
+        wide[f"pooled.{met}"] = wide[cols].mean(axis=1, skipna=False)
+
+    pairs = [
+        ("target_vm_core_edge", "source_core_edge_ccicenc"),
+        ("target_vm_core_edge", "target_pseudo"),
+        ("target_vm_core_edge", "target_unvetoed"),
+        ("target_vm_iad", "source_iad_cpl_ccicenc"),
+        ("target_vm_iad", "target_pseudo"),
+        ("target_vm_iad", "target_unvetoed"),
+        ("target_vm_iad", "target_vm_core_edge"),
+        ("source_core_edge_ccicenc", "source_ccicenc"),
+        ("target_pseudo", "source_core_edge_ccicenc"),
+    ]
+    pairs += [(a, b) for a, b in [("target_vm_core_edge", "target_vm_cutpaste"),
+                                  ("target_vm_core_edge", "target_vm_negonly"),
+                                  ("target_vm_core_edge", "target_pseudo_conf"),
+                                  ("target_vm_core_edge", "target_vm_procedural")]
+              if b in set(wide.arm)]
+    rows = []
+    for subset, df in (("all_reps", wide), ("excl_dev_reps", wide[~wide.rep.isin(dev_reps)])):
+        for a, b in pairs:
+            for tgt in targets + ["pooled"]:
+                for met in ("f1_tol2", "ap"):
+                    rows.extend(dict(subset=subset, **x) for x in stats.compare(
+                        df, dict(name=f"{tgt}", family=f"{subset}_{met}", a=a, b=b,
+                                 metric=f"{tgt}.{met}", n_levels=[n]), B=B))
+    res = pd.DataFrame(rows)
+    res.to_csv(root / "comparisons_ext.csv", index=False)
+    lines = ["# VM-UDA supplementary analysis (NOT part of the committed V1-V6 plan)", "",
+             f"Development replicate(s) excluded in `excl_dev_reps`: {list(dev_reps)}. "
+             "`pooled` = mean over the external targets per run. Holm is not applied here.", "",
+             "| subset | A | B | target | model | metric | delta | 95% CI | p | wins |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in res.itertuples():
+        lines.append(f"| {r.subset} | {r.a} | {r.b} | {r.comparison} | {r.model} | {r.metric.split('.')[-1]} | "
+                     f"{r.delta:+.4f} | [{r.ci_lo:+.4f}, {r.ci_hi:+.4f}] | {r.p:.4f} | {r.wins}/{r.n_pairs} |")
+    fp = root / "report_vm_uda_ext.md"
+    fp.write_text("\n".join(lines) + "\n")
+    log(f"[vm-eval] wrote {fp} ({len(res)} cells)")
+    return fp
+
+
 def stage_run(cfg: dict, reps: list[int], n: int, seeds: list[int], models: list[str],
               targets: list[str], workers: int):
     t0 = time.time()
@@ -418,7 +489,7 @@ def stage_run(cfg: dict, reps: list[int], n: int, seeds: list[int], models: list
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stage", choices=["run", "prepare", "worker", "report"])
+    ap.add_argument("stage", choices=["run", "prepare", "worker", "report", "report_ext"])
     ap.add_argument("--config", default="configs/paper/iad.yaml")
     ap.add_argument("--reps", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     ap.add_argument("--n", type=int, default=50)
@@ -439,6 +510,8 @@ def main():
         run_worker(cfg, Path(a.jobs), a.worker, a.n_workers)
     elif a.stage == "report":
         stage_report(cfg, a.targets, n=a.n, B=int(cfg.get("stats", {}).get("bootstrap", 10000)))
+    elif a.stage == "report_ext":
+        stage_report_ext(cfg, a.targets, n=a.n, B=int(cfg.get("stats", {}).get("bootstrap", 10000)))
 
 
 if __name__ == "__main__":

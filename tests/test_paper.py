@@ -475,5 +475,22 @@ class TestBreakthroughIADAndVetoUDA(unittest.TestCase):
             self.assertEqual(int(v3["wins"]), 10)
 
 
+class TestHeldoutSeal(unittest.TestCase):
+    def test_sealed_until_freeze_and_dhash_is_64bit(self):
+        from PIL import Image
+        from paper import heldout
+
+        img = Image.fromarray((np.random.default_rng(0).random((64, 64)) * 255).astype(np.uint8))
+        self.assertLess(heldout._dhash(img), 2 ** 64)
+        old = heldout.FREEZE
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                heldout.FREEZE = Path(td) / "freeze.json"
+                with self.assertRaises(PermissionError):
+                    heldout.load_sealed({"work_dir": td}, "crkwh100")
+        finally:
+            heldout.FREEZE = old
+
+
 if __name__ == "__main__":
     unittest.main()
