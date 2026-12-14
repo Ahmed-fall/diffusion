@@ -434,6 +434,46 @@ class TestBreakthroughIADAndVetoUDA(unittest.TestCase):
         self.assertGreater((w_safe > 0).mean(), 0.70)
         self.assertEqual(int(w_safe[15, 25]), 0)
 
+    def test_vm_uda_eval_job_grid_and_report_pipeline(self):
+        from paper import vm_uda_eval as vme
+
+        cfg = common.load_config(common.ROOT / "configs/paper/iad.yaml")
+        jobs = vme.build_jobs(cfg, reps=[0, 1, 2, 3, 4], n=50, seeds=[0, 1, 2, 3, 4],
+                              models=["mobilenetv3_unet", "resnet18_unet"],
+                              targets=vme.DEFAULT_TARGETS)
+        # 4 source arms * 5*2*5 (200) + 4 target arms * 5 targets * 5*2*5 (1000) = 1200
+        self.assertEqual(len(jobs), 1200)
+        self.assertEqual(len({j["name"] for j in jobs}), 1200)
+
+        # Synthetic 5-rep report test verifying Holm + paired comparisons + Markdown output
+        with tempfile.TemporaryDirectory() as td:
+            cfg["work_dir"] = td
+            root = vme.vm_root(cfg)
+            for rep in range(5):
+                for seed in range(2):
+                    for arm, tgt, f1, c5 in [
+                        ("source_core_edge_ccicenc", "all", 0.55 + 0.01 * rep, 0.67),
+                        ("source_iad_cpl_ccicenc", "all", 0.58 + 0.01 * rep, 0.67),
+                        ("target_pseudo", "cfd", 0.54 + 0.01 * rep, 0.65),
+                        ("target_unvetoed", "cfd", 0.25 + 0.01 * rep, 0.64),
+                        ("target_vm_core_edge", "cfd", 0.68 + 0.01 * rep, 0.675),
+                        ("target_vm_iad", "cfd", 0.65 + 0.01 * rep, 0.672),
+                    ]:
+                        j = dict(kind=("source" if tgt == "all" else "target"), arm=arm, target=tgt,
+                                 rep=rep, n=50, model="mobilenetv3_unet", seed=seed,
+                                 name=f"{arm}__{tgt}__rep{rep}__N50__mobilenetv3_unet__s{seed}")
+                        common.write_json(vme.job_result_fp(root, j), dict(
+                            meta=j, val_dice=0.75,
+                            test={"crack500_test": {"dice": c5}, "cfd": {"f1_tol2": f1, "dice": f1}},
+                        ))
+            rep_fp = vme.stage_report(cfg, targets=["cfd"], n=50, B=200)
+            self.assertTrue(rep_fp.exists())
+            cmp_df = pd.read_csv(root / "comparisons.csv")
+            v3 = cmp_df[cmp_df["comparison"] == "V3_vm_core_vs_unvetoed_cfd"].iloc[0]
+            self.assertGreater(v3["delta"], 0.40)
+            self.assertEqual(int(v3["n_reps"]), 5)
+            self.assertEqual(int(v3["wins"]), 10)
+
 
 if __name__ == "__main__":
     unittest.main()

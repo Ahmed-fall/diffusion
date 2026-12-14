@@ -200,6 +200,8 @@ def harvest_veto_target_patches(
         else:
             gt_bin = None
         w, h = im.size
+        if gt_bin is not None and gt_bin.shape != (h, w):
+            gt_bin = np.asarray(Image.fromarray(gt_bin.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 127
         side = min(h, w, 256)
         if side < 96:
             cand_imgs.append(np.asarray(im.resize((256, 256), Image.BILINEAR), np.uint8))
@@ -224,11 +226,12 @@ def harvest_veto_target_patches(
     q98 = np.quantile(P_all.reshape(len(P_all), -1), 0.98, axis=1)
     rank_score = q98 + P_all.mean(axis=(1, 2))
 
+    eff_per_img = max(max_per_img, int(np.ceil(max_bgs / max(len(adapt_pairs), 1))))
     order = np.argsort(rank_score)
     picked, per_img = [], {}
     for k in order:
         src = cand_src[int(k)]
-        if per_img.get(src, 0) >= max_per_img:
+        if per_img.get(src, 0) >= eff_per_img:
             continue
         picked.append(int(k))
         per_img[src] = per_img.get(src, 0) + 1
