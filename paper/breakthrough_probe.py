@@ -60,19 +60,21 @@ def build_veto_supervision(
     soft_u8: np.ndarray,
     hole: np.ndarray,
     p_src: np.ndarray,
-    tau_veto: float = 0.03,
-    dilate_px: int = 5,
+    tau_veto: float = 0.20,
+    dilate_px: int = 4,
     tau_pos: float | None = None,
+    max_veto_quantile: float | None = 0.90,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build (y_u8, w_u8) for a synthetic crack injected onto an unlabelled target patch.
 
     Args:
-      soft_u8:   uint8 [H,W] synthetic counterfactual soft label (0..255)
-      hole:      float32 [H,W] synthetic inpainting hole mask in [0,1]
-      p_src:     float32 [H,W] source segmenter crack probability on raw target patch
-      tau_veto:  conservative low probability threshold to veto suspected target cracks
-      dilate_px: morphological safety buffer (pixels) around suspected target cracks
-      tau_pos:   optional high-precision positive anchor threshold outside hole (e.g. 0.80)
+      soft_u8:           uint8 [H,W] synthetic counterfactual soft label (0..255)
+      hole:              float32 [H,W] synthetic inpainting hole mask in [0,1]
+      p_src:             float32 [H,W] source segmenter crack probability on raw target patch
+      tau_veto:          calibrated low probability threshold to veto suspected target cracks
+      dilate_px:         morphological safety buffer (pixels) around suspected target cracks
+      tau_pos:           optional high-precision positive anchor threshold outside hole (e.g. 0.80)
+      max_veto_quantile: per-patch quantile floor so ambient background bias never vetoes 100% of patch
 
     Returns:
       y_u8: uint8 [H,W] supervision target (0..255, divide by 255 in loss)
@@ -80,7 +82,11 @@ def build_veto_supervision(
     """
     y01 = soft_u8.astype(np.float32) / 255.0
     syn_pos = y01 > 0.02
-    veto = binary_dilation(p_src > float(tau_veto), iterations=int(dilate_px)) if dilate_px > 0 else (p_src > float(tau_veto))
+    eff_tau = float(tau_veto)
+    if max_veto_quantile is not None:
+        eff_tau = max(eff_tau, float(np.quantile(p_src, float(max_veto_quantile))))
+    raw_veto = p_src > eff_tau
+    veto = binary_dilation(raw_veto, iterations=int(dilate_px)) if dilate_px > 0 else raw_veto
     active = (~veto) | syn_pos
     if tau_pos is not None:
         hi_pos = (p_src >= float(tau_pos)) & (hole < 0.1)
@@ -164,17 +170,21 @@ def harvest_veto_target_patches(
     out_dir: Path,
     max_bgs: int = 80,
     max_per_img: int = 2,
-    tau_veto: float = 0.03,
-    dilate_px: int = 5,
+    dilate_px: int = 4,
+    max_veto_quantile: float = 0.90,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Harvest unlabelled target patches + dense P_src maps using ONLY the source segmenter."""
-    cache_fp = out_dir / f"veto_bgs_{target}.npz"
-    meta_fp = out_dir / f"veto_bgs_{target}.json"
+    """Harvest unlabelled target patches + dense P_src maps using calibrated source-only thresholds."""
+    cache_fp = out_dir / f"veto_v2_bgs_{target}.npz"
+    meta_fp = out_dir / f"veto_v2_bgs_{target}.json"
     if cache_fp.exists() and meta_fp.exists():
         z = np.load(cache_fp)
-        return z["imgs"], z["p_src"], read_json(meta_fp)
+        return z["imgs"], z["p_src"].astype(np.float32), read_json(meta_fp)
 
     ck = torch.load(scorer_ck_fp, map_location="cpu", weights_only=False)
+    thr_src = float(ck["thr"])
+    base_tau = max(0.20, 0.40 * thr_src)
+    tau_pos = min(0.92, max(0.75, thr_src + 0.15))
+
     net = build_net(ck["model"], ck["encoder"], cfg).to(DEV)
     net.load_state_dict(ck["state"])
     net.eval()
@@ -210,10 +220,11 @@ def harvest_veto_target_patches(
                     cand_gt.append(np.zeros((256, 256), np.uint8))
 
     P_all = predict(net, torch.from_numpy(np.stack(cand_imgs))).float().numpy()  # [M_cand, 256, 256]
-    susp_area = (P_all > float(tau_veto)).mean(axis=(1, 2))
+    # Continuous tie-free ranking: lowest top-2% + mean crack probability (strictly zero target labels)
+    q98 = np.quantile(P_all.reshape(len(P_all), -1), 0.98, axis=1)
+    rank_score = q98 + P_all.mean(axis=(1, 2))
 
-    # Select patches with lowest source-segmenter suspected crack area (strictly zero target labels used)
-    order = np.argsort(susp_area)
+    order = np.argsort(rank_score)
     picked, per_img = [], {}
     for k in order:
         src = cand_src[int(k)]
@@ -228,8 +239,13 @@ def harvest_veto_target_patches(
     sel_psrc = P_all[picked].astype(np.float16)
     sel_gt = np.stack([cand_gt[k] for k in picked]).astype(bool)
 
-    # Post-hoc audit ONLY (measures how well the veto mask suppresses real target crack poisoning):
-    veto_masks = np.stack([binary_dilation(p.astype(np.float32) > tau_veto, iterations=dilate_px) for p in sel_psrc])
+    # Post-hoc audit ONLY (measures how well calibrated veto masking suppresses real target crack poisoning):
+    veto_masks = []
+    for p in sel_psrc:
+        pf = p.astype(np.float32)
+        tk = max(base_tau, float(np.quantile(pf, max_veto_quantile)))
+        veto_masks.append(binary_dilation(pf > tk, iterations=dilate_px))
+    veto_masks = np.stack(veto_masks)
     total_gt_px = int(sel_gt.sum())
     vetoed_gt_px = int((sel_gt & veto_masks).sum())
     clean_px = ~veto_masks
@@ -238,9 +254,12 @@ def harvest_veto_target_patches(
         target=target,
         n_candidates=len(cand_imgs),
         n_harvested=len(picked),
-        scorer_thr=round(float(ck["thr"]), 3),
-        tau_veto=tau_veto,
+        scorer_thr=round(thr_src, 3),
+        tau_veto=round(base_tau, 4),
+        tau_pos=round(tau_pos, 4),
         dilate_px=dilate_px,
+        max_veto_quantile=max_veto_quantile,
+        p_src_bg_median=round(float(np.median(sel_psrc)), 4),
         certified_clean_area_pct=round(float(clean_px.mean() * 100.0), 2),
         # Post-hoc GT audit only (never read by training):
         posthoc_patches_with_any_crack_frac=round(float(sel_gt.any(axis=(1, 2)).mean()), 4),
@@ -250,7 +269,8 @@ def harvest_veto_target_patches(
     out_dir.mkdir(parents=True, exist_ok=True)
     save_npz_atomic(cache_fp, imgs=sel_imgs, p_src=sel_psrc)
     write_json(meta_fp, meta)
-    log(f"[vm-uda] {target}: clean_area={meta['certified_clean_area_pct']}%, "
+    log(f"[vm-uda] {target}: tau_veto={meta['tau_veto']} (bg_med={meta['p_src_bg_median']}), "
+        f"clean_area={meta['certified_clean_area_pct']}%, "
         f"posthoc veto_recall={meta['posthoc_veto_recall_on_gt_cracks']:.3f}, "
         f"residual_poison={meta['posthoc_unvetoed_crack_poison_pct']:.4f}%")
     del net
@@ -268,9 +288,10 @@ def build_vm_target_pool(
     seed: int,
     generator_kind: str = "core_edge",
     sigma_d: float = 4.0,
-    tau_veto: float = 0.03,
-    dilate_px: int = 5,
+    tau_veto: float = 0.20,
+    dilate_px: int = 4,
     tau_pos: float = 0.80,
+    coupled: bool = True,
 ) -> dict:
     """Synthesize target-surface counterfactual pairs + pixelwise veto masks (pure & hybrid)."""
     out_fp = Path(out_fp)
@@ -343,7 +364,9 @@ def build_vm_target_pool(
             for j in range(e - s):
                 km, kb = int(mi[j]), int(bi[j])
                 hole = holes_all[km]
-                syn_u8, soft_u8, _ = iad_render_and_label(bg_imgs_u8[kb], r_batch[j], hole, dist_all[km], r_max=r_max, sigma_d=sigma_d)
+                syn_u8, soft_u8, _ = iad_render_and_label(
+                    bg_imgs_u8[kb], r_batch[j], hole, dist_all[km], r_max=r_max, sigma_d=sigma_d, coupled=coupled
+                )
                 yp, wp = build_veto_supervision(soft_u8, hole, bg_psrc[kb], tau_veto, dilate_px, tau_pos=None)
                 yh, wh = build_veto_supervision(soft_u8, hole, bg_psrc[kb], tau_veto, dilate_px, tau_pos=tau_pos)
                 imgs_out.append(syn_u8); y_pure.append(yp); w_pure.append(wp); y_hyb.append(yh); w_hyb.append(wh)
@@ -506,11 +529,17 @@ def run_breakthrough_probe(
 
     src_iad_fp = out_root / "pools" / f"source_iad_rep{rep}_N{n}.npz"
     iad_pool_meta = iad_raw_pool(gdir, src_iad_fp, n_pool, seed=700 + 100 * rep + n,
-                                 student_name="iad", sigma_d=sigma_d, bg_imgs_override=src_bgs)
+                                 student_name="iad", sigma_d=sigma_d, coupled=False, bg_imgs_override=src_bgs)
     z_iad = np.load(src_iad_fp)
     src_iad_pool = (torch.from_numpy(z_iad["imgs"]), torch.from_numpy(z_iad["soft_cf"]), 255.0)
 
-    # 2. Prepare zero-leakage target splits & veto-masked target harvests
+    src_iad_cpl_fp = out_root / "pools" / f"source_iad_coupled_rep{rep}_N{n}.npz"
+    iad_raw_pool(gdir, src_iad_cpl_fp, n_pool, seed=700 + 100 * rep + n,
+                 student_name="iad", sigma_d=sigma_d, coupled=True, bg_imgs_override=src_bgs)
+    z_iad_cpl = np.load(src_iad_cpl_fp)
+    src_iad_cpl_pool = (torch.from_numpy(z_iad_cpl["imgs"]), torch.from_numpy(z_iad_cpl["soft_cf"]), 255.0)
+
+    # 2. Prepare zero-leakage target splits & calibrated veto-masked target harvests
     scorer_ck = ensure_source_scorer(cfg, out_root, rep, n, rx, ry, vx_t, vy_t, src_cf_pool)
     target_data = {}
     all_evals = {"crack500_test": c5_eval}
@@ -524,7 +553,7 @@ def run_breakthrough_probe(
 
     rows = []
 
-    # 3. Evaluate (or load cached) source-only baselines + new VAE-free IAD arms
+    # 3. Evaluate (or load cached) source-only baselines + VAE-free IAD & IAD-Coupled arms
     src_arms = [
         ("source_real", "imagenet", None, True),
         ("source_ccicenc", "ccic", None, True),
@@ -532,6 +561,8 @@ def run_breakthrough_probe(
         ("source_core_edge_ccicenc", "ccic", src_cf_pool, True),
         ("source_iad", "imagenet", src_iad_pool, False),
         ("source_iad_ccicenc", "ccic", src_iad_pool, False),
+        ("source_iad_coupled", "imagenet", src_iad_cpl_pool, False),
+        ("source_iad_coupled_ccicenc", "ccic", src_iad_cpl_pool, False),
     ]
     for model in models:
         for seed in seeds:
@@ -546,24 +577,29 @@ def run_breakthrough_probe(
                     row[f"{tgt}_f1"] = r["test"][tgt]["f1_tol2"]
                 rows.append(row)
 
-    # 4. Breakthrough 2: Veto-Masked Target Adaptation per target (plus cached core_edge baselines)
+    # 4. Breakthrough 2: Calibrated Veto-Masked Target Adaptation per target (v2 bypasses uncalibrated v1 cache)
     for tgt in targets:
         td = target_data[tgt]
-        vm_cf_fp = out_root / "pools" / f"target_{tgt}_vm_core_edge_rep{rep}_N{n}.npz"
+        vm = td["veto_meta"]
+        vm_cf_fp = out_root / "pools" / f"target_{tgt}_vm2_core_edge_rep{rep}_N{n}.npz"
         build_vm_target_pool(gdir, td["bgs"], td["psrc"], vm_cf_fp, n_pool, seed=900 + 100 * rep + n,
-                             generator_kind="core_edge", sigma_d=sigma_d)
-        vm_iad_fp = out_root / "pools" / f"target_{tgt}_vm_iad_rep{rep}_N{n}.npz"
+                             generator_kind="core_edge", sigma_d=sigma_d,
+                             tau_veto=float(vm["tau_veto"]), dilate_px=int(vm["dilate_px"]),
+                             tau_pos=float(vm["tau_pos"]))
+        vm_iad_fp = out_root / "pools" / f"target_{tgt}_vm2_iad_cpl_rep{rep}_N{n}.npz"
         build_vm_target_pool(gdir, td["bgs"], td["psrc"], vm_iad_fp, n_pool, seed=950 + 100 * rep + n,
-                             generator_kind="iad", sigma_d=sigma_d)
+                             generator_kind="iad", sigma_d=sigma_d,
+                             tau_veto=float(vm["tau_veto"]), dilate_px=int(vm["dilate_px"]),
+                             tau_pos=float(vm["tau_pos"]), coupled=True)
 
         z_vcf = np.load(vm_cf_fp)
         z_viad = np.load(vm_iad_fp)
         vm_arms = [
-            ("target_vm_core_edge_ccicenc", "ccic", src_cf_pool,
+            ("target_vm2_core_edge_ccicenc", "ccic", src_cf_pool,
              (torch.from_numpy(z_vcf["imgs"]), torch.from_numpy(z_vcf["y_pure"]), torch.from_numpy(z_vcf["w_pure"]))),
-            ("target_vm_hyb_core_edge_ccicenc", "ccic", src_cf_pool,
+            ("target_vm2_hyb_core_edge_ccicenc", "ccic", src_cf_pool,
              (torch.from_numpy(z_vcf["imgs"]), torch.from_numpy(z_vcf["y_hyb"]), torch.from_numpy(z_vcf["w_hyb"]))),
-            ("target_vm_iad_ccicenc", "ccic", src_iad_pool,
+            ("target_vm2_iad_cpl_ccicenc", "ccic", src_iad_cpl_pool,
              (torch.from_numpy(z_viad["imgs"]), torch.from_numpy(z_viad["y_pure"]), torch.from_numpy(z_viad["w_pure"]))),
         ]
         tgt_evals = {"crack500_test": c5_eval, tgt: td["test"]}
@@ -634,7 +670,8 @@ def run_breakthrough_probe(
         lines += [
             "",
             f"## 3. Breakthrough 1 & 2 — `{tgt}` (held-out F1@tol2 & CRACK500 retention)",
-            f"Veto audit: clean_area={vm['certified_clean_area_pct']}%, "
+            f"Veto audit: tau_veto={vm['tau_veto']} (bg_med={vm.get('p_src_bg_median')}), "
+            f"clean_area={vm['certified_clean_area_pct']}%, "
             f"patches_with_gt_crack={vm['posthoc_patches_with_any_crack_frac']}, "
             f"veto_recall_on_gt_cracks={vm['posthoc_veto_recall_on_gt_cracks']}, "
             f"residual_poison={vm['posthoc_unvetoed_crack_poison_pct']}%",

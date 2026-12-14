@@ -56,7 +56,8 @@ def raw_student_fp(cfg, d: dict, rep: int, n: int) -> Path:
 
 def raw_iad_fp(cfg, d: dict, rep: int, n: int) -> Path:
     sig = float(d.get("sigma_d", 4.0))
-    key = f"iad_{d.get('gen', 'ours')}_{d.get('student', 'iad')}_s{sig:g}_{d['raw_n']}{_bgc_suffix(d)}"
+    cpl = "_cpl1" if d.get("coupled", False) else ""
+    key = f"iad_{d.get('gen', 'ours')}_{d.get('student', 'iad')}_s{sig:g}{cpl}_{d['raw_n']}{_bgc_suffix(d)}"
     return work_dir(cfg) / "pools" / "raw" / key / f"rep{rep}_N{n}.npz"
 
 
@@ -110,7 +111,8 @@ def build_pool(cfg, name: str, rep: int, n: int) -> Path:
             raise FileNotFoundError(f"{ck} missing (run the 'iad' stage first)")
         raw = raw_iad_fp(cfg, d, rep, n)
         iad_raw_pool(gdir, raw, d["raw_n"], seed, student_name=sname,
-                     sigma_d=float(d.get("sigma_d", 4.0)), bg_ccic_frac=bg_ccic_frac)
+                     sigma_d=float(d.get("sigma_d", 4.0)), coupled=bool(d.get("coupled", False)),
+                     bg_ccic_frac=bg_ccic_frac)
     else:
         raise ValueError(f"unknown pool source {d['source']}")
     return write_spec(spec_fp, raw, select=d["select"], label=d["label"], n=d["n"], pool_def=name, **extra)

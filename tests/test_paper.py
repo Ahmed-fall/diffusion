@@ -74,7 +74,8 @@ class TestCommonAndConfigs(unittest.TestCase):
                 os.environ["CUDA_VISIBLE_DEVICES"] = old_cvd
 
     def test_full_and_smoke_plan_no_error(self):
-        for rel in ("configs/paper/full.yaml", "configs/paper/scout.yaml", "configs/paper/core_edge.yaml"):
+        for rel in ("configs/paper/full.yaml", "configs/paper/scout.yaml",
+                    "configs/paper/core_edge.yaml", "configs/paper/iad.yaml"):
             cfg = common.load_config(common.ROOT / rel)
             with tempfile.TemporaryDirectory() as td:
                 cfg["work_dir"] = td
@@ -361,6 +362,21 @@ class TestBreakthroughIADAndVetoUDA(unittest.TestCase):
         self.assertLess(soft[20:44, 22].mean(), 25.0)
         self.assertEqual(int(hard[20:44, 22].sum()), 0)
 
+        # Coupled mode removes far-halo darkening from I_syn AND saturates crack core to 255
+        syn_c, soft_c, hard_c = iad_render_and_label(bg, rmap, hole[0, 0].numpy(), dist, sigma_d=3.0, coupled=True)
+        self.assertEqual(int(soft_c[20:44, 31:33].min()), 255)
+        self.assertGreater(syn_c[20:44, 22].mean(), 196.0)
+        self.assertEqual(int(soft_c[20:44, 22].max()), 0)
+        self.assertEqual(int(hard_c[20:44, 22].sum()), 0)
+
+        # Verify raw_iad_fp namespaces coupled=True separately from coupled=False
+        from paper import run as prun
+        cfg = common.load_config(common.ROOT / "configs/paper/iad.yaml")
+        fp_v1 = prun.raw_iad_fp(cfg, grid.pool_def(cfg, "iad_v1"), 0, 50)
+        fp_cpl = prun.raw_iad_fp(cfg, grid.pool_def(cfg, "iad_cpl"), 0, 50)
+        self.assertNotEqual(fp_v1, fp_cpl)
+        self.assertIn("_cpl1_", str(fp_cpl))
+
     def test_veto_masked_loss_zero_gradient_on_vetoed_pixels(self):
         import torch
         import torch.nn.functional as F
@@ -410,6 +426,13 @@ class TestBreakthroughIADAndVetoUDA(unittest.TestCase):
         self.assertEqual(int(w_h[15, 25]), 255)  # high-confidence target crack anchored as positive
         self.assertEqual(int(y_h[15, 25]), 255)
         self.assertEqual(int(w_h[15, 23]), 0)    # uncertain boundary around it still vetoed!
+
+        # Quantile floor prevents clean_area=0% collapse when ambient p_src exceeds tau_veto everywhere
+        p_elevated = np.full((32, 32), 0.12, np.float32)
+        p_elevated[10:24, 24:26] = 0.65
+        _, w_safe = build_veto_supervision(soft_u8, hole, p_elevated, tau_veto=0.05, dilate_px=1, max_veto_quantile=0.90)
+        self.assertGreater((w_safe > 0).mean(), 0.70)
+        self.assertEqual(int(w_safe[15, 25]), 0)
 
 
 if __name__ == "__main__":

@@ -121,10 +121,21 @@ def iad_render_and_label(
     r_max: float = 0.85,
     min_tau: float = 0.06,
     sigma_d: float = 4.0,
+    coupled: bool = False,
     return_untapered: bool = False,
 ):
-    """Render I_syn = I_bg * (1 - r) and self-label Y_IAD directly from intrinsic r_map."""
+    """Render I_syn = I_bg * (1 - r) and self-label Y_IAD directly from intrinsic r_map.
+
+    When coupled=True, applies a flat-top crack corridor directly to r BEFORE rendering I_syn
+    and maps [0.25*tau, tau] -> [0, 1] (r >= tau -> 1.0), eliminating any image-label halo
+    discrepancy and preventing core crack labels from dropping below 1.0.
+    """
     r = np.clip(r_map.astype(np.float32), 0.0, r_max) * hole
+    if coupled:
+        d_excess = np.maximum(dist_thin - 2.0, 0.0)
+        w_corr = np.exp(-0.5 * (d_excess / max(float(sigma_d) * 0.65, 1.0)) ** 2).astype(np.float32)
+        r = r * w_corr
+
     bg01 = bg_u8.astype(np.float32) / 255.0
     syn01 = np.clip(bg01 * (1.0 - r[..., None]), 0.0, 1.0)
     syn_u8 = np.clip(np.rint(syn01 * 255.0), 0, 255).astype(np.uint8)
@@ -139,10 +150,16 @@ def iad_render_and_label(
     except ValueError:
         tau = min_tau
 
-    soft_un = np.clip(r / (2.0 * tau), 0.0, 1.0) * inside
-    w_spatial = np.exp(-0.5 * (dist_thin / float(sigma_d)) ** 2).astype(np.float32)
-    soft = soft_un * w_spatial
-    hard = ((r > tau) & (dist_thin <= 2.0 * float(sigma_d)) & inside).astype(np.uint8)
+    if coupled:
+        soft_un = np.clip((r - 0.25 * tau) / max(0.75 * tau, 1e-6), 0.0, 1.0) * inside
+        soft = soft_un
+        hard = ((r >= tau) & inside).astype(np.uint8)
+    else:
+        soft_un = np.clip(r / (2.0 * tau), 0.0, 1.0) * inside
+        w_spatial = np.exp(-0.5 * (dist_thin / float(sigma_d)) ** 2).astype(np.float32)
+        soft = soft_un * w_spatial
+        hard = ((r > tau) & (dist_thin <= 2.0 * float(sigma_d)) & inside).astype(np.uint8)
+
     soft_u8 = np.clip(np.rint(soft * 255.0), 0, 255).astype(np.uint8)
     if return_untapered:
         soft_un_u8 = np.clip(np.rint(soft_un * 255.0), 0, 255).astype(np.uint8)
@@ -391,6 +408,7 @@ def iad_raw_pool(
     seed: int,
     student_name: str = "iad",
     sigma_d: float = 4.0,
+    coupled: bool = False,
     bg_ccic_frac: float | None = 0.5,
     bg_imgs_override: np.ndarray | None = None,
     chunk: int = 32,
@@ -462,7 +480,7 @@ def iad_raw_pool(
                 hole = holes_all[km]
                 syn_u8, scf_u8, hcf_u8, sun_u8 = iad_render_and_label(
                     bg_batch_u8[j], r_batch[j], hole, dist_all[km],
-                    r_max=r_max, sigma_d=sigma_d, return_untapered=True,
+                    r_max=r_max, sigma_d=sigma_d, coupled=coupled, return_untapered=True,
                 )
                 rl, soft = relabel_from_pixels(syn_u8, bg_batch_u8[j], hole)
                 out["imgs"].append(syn_u8); out["mask"].append(thin)
@@ -479,7 +497,7 @@ def iad_raw_pool(
     save_npz_atomic(out_fp, **arrays, lapvar=np.array(lapvar, np.float32), align_iou=np.array(align, np.float32),
                     align_cf_iou=np.array(align_cf, np.float32), mask_idx=np.array(mask_idx), bg_idx=np.array(bg_idx))
     meta = dict(
-        kind="iad_student", vae_free=True, gen_dir=str(gen_dir), student=student_name,
+        kind="iad_student", vae_free=True, coupled=bool(coupled), gen_dir=str(gen_dir), student=student_name,
         n_params=int(ck.get("n_params", 0)), n=n_raw, seed=seed, sigma_d=float(sigma_d),
         bg_ccic_frac_req=bg_ccic_frac, bg_ccic_frac_actual=round(float(bg_ccic_actual), 4),
         gpu_ms_per_img=round(1000 * t_gen / n_raw, 3),
