@@ -38,7 +38,7 @@ from .core_edge_adapt import build_core_edge_pool, get_target_split, train_and_e
 from .generator import gen_dir
 from .iad_student import iad_raw_pool, iad_render_and_label, load_iad_student, train_iad
 from .pools import DEV, sample_bg_indices
-from .seg import best_threshold, build_net, predict, scores
+from .seg import best_threshold, build_net, predict, score_eval, scores
 
 
 # --------------------------------------------------- veto-masked loss & labels
@@ -172,8 +172,17 @@ def harvest_veto_target_patches(
     max_per_img: int = 2,
     dilate_px: int = 4,
     max_veto_quantile: float = 0.90,
+    roi_paths: list | None = None,
+    roi_grid: int = 7,
+    roi_min_cover: float = 0.98,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Harvest unlabelled target patches + dense P_src maps using calibrated source-only thresholds."""
+    """Harvest unlabelled target patches + dense P_src maps using calibrated source-only thresholds.
+
+    roi_paths (sealed Stone331 only): per-image input surface masks shipped with the images (no crack
+    labels). For such images the 3x3 crop grid becomes roi_grid x roi_grid and only crops with at least
+    roi_min_cover of their pixels on the surface are candidates, so off-surface background is never
+    harvested. Images without an ROI use the unchanged development rule.
+    """
     cache_fp = out_dir / f"veto_v2_bgs_{target}.npz"
     meta_fp = out_dir / f"veto_v2_bgs_{target}.json"
     if cache_fp.exists() and meta_fp.exists():
@@ -190,6 +199,7 @@ def harvest_veto_target_patches(
     net.eval()
 
     cand_imgs, cand_src, cand_gt = [], [], []
+    n_roi_skipped = 0
     for idx, (ip, mp) in enumerate(adapt_pairs):
         im = Image.open(ip).convert("RGB")
         gt_raw = np.asarray(Image.open(mp).convert("L")) if mp is not None else None
@@ -203,6 +213,31 @@ def harvest_veto_target_patches(
         if gt_bin is not None and gt_bin.shape != (h, w):
             gt_bin = np.asarray(Image.fromarray(gt_bin.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 127
         side = min(h, w, 256)
+        roi_bin = None
+        if roi_paths is not None and roi_paths[idx] is not None:
+            ra = Image.open(roi_paths[idx]).convert("L")
+            if ra.size != (w, h):
+                ra = ra.resize((w, h), Image.NEAREST)
+            roi_bin = np.asarray(ra) > 127
+            if roi_bin.mean() >= 0.999:
+                roi_bin = None
+        if roi_bin is not None:
+            n_kept = 0
+            for y0 in sorted({int(round(v)) for v in np.linspace(0, max(0, h - side), roi_grid)}):
+                for x0 in sorted({int(round(v)) for v in np.linspace(0, max(0, w - side), roi_grid)}):
+                    if roi_bin[y0:y0 + side, x0:x0 + side].mean() < roi_min_cover:
+                        continue
+                    crop = im.crop((x0, y0, x0 + side, y0 + side)).resize((256, 256), Image.BILINEAR)
+                    cand_imgs.append(np.asarray(crop, np.uint8))
+                    cand_src.append(idx)
+                    if gt_bin is not None:
+                        gcrop = Image.fromarray(gt_bin[y0:y0 + side, x0:x0 + side].astype(np.uint8) * 255)
+                        cand_gt.append((np.asarray(gcrop.resize((256, 256), Image.NEAREST)) > 127).astype(np.uint8))
+                    else:
+                        cand_gt.append(np.zeros((256, 256), np.uint8))
+                    n_kept += 1
+            n_roi_skipped += int(n_kept == 0)
+            continue
         if side < 96:
             cand_imgs.append(np.asarray(im.resize((256, 256), Image.BILINEAR), np.uint8))
             cand_src.append(idx)
@@ -257,6 +292,7 @@ def harvest_veto_target_patches(
         target=target,
         n_candidates=len(cand_imgs),
         n_harvested=len(picked),
+        n_images_without_roi_crop=n_roi_skipped,
         scorer_thr=round(thr_src, 3),
         tau_veto=round(base_tau, 4),
         tau_pos=round(tau_pos, 4),
@@ -479,8 +515,8 @@ def train_and_eval_vm(
 
     net.load_state_dict(best_st)
     res = dict(meta=meta or {}, val_dice=best_vd, thr=best_thr, seconds=round(time.perf_counter() - t0, 1), test={})
-    for name, (ex, ey) in eval_dict.items():
-        res["test"][name] = scores(predict(net, ex), ey, best_thr)
+    for name, ev in eval_dict.items():  # (x, y) dev sets; (x, y, roi) sealed sets -> scores_sealed
+        res["test"][name] = score_eval(predict(net, ev[0]), ev, best_thr)
     write_json(out_json, res)
     del net, best_st
     torch.cuda.empty_cache()

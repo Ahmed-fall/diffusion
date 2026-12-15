@@ -47,7 +47,7 @@ from .common import (PowerMeter, ROOT, amp_dtype, load_config, load_script, log,
                      set_seed, work_dir, write_json)
 from .generator import gen_dir
 from .pools import DEV, LUM_W, load_decoder, load_student, photometric_cf_sample, sample_bg_indices
-from .seg import build_net, best_threshold, predict, scores
+from .seg import build_net, best_threshold, predict, score_eval, scores
 
 
 def save_visual_grid(out_fp: Path, rows: list[tuple[np.ndarray, ...]]):
@@ -430,8 +430,8 @@ def train_and_eval(
                 best_st = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
     net.load_state_dict(best_st)
     res = dict(meta=meta or {}, val_dice=best_vd, thr=best_thr, seconds=round(time.perf_counter() - t0, 1), test={})
-    for name, (tx, ty) in eval_dict.items():
-        res["test"][name] = scores(predict(net, tx), ty, best_thr)
+    for name, ev in eval_dict.items():  # (x, y) dev sets; (x, y, roi) sealed sets -> scores_sealed
+        res["test"][name] = score_eval(predict(net, ev[0]), ev, best_thr)
     write_json(out_json, res)
     del net, best_st
     torch.cuda.empty_cache()

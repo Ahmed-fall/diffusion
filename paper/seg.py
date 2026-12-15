@@ -141,6 +141,89 @@ def scores(P, Y, thr, ap=True, tol=2):
     return out
 
 
+# Logit-spaced threshold grid (1e-4 .. 1-1e-4): dense in both tails, so tolerance AP barely depends on
+# how a model's probabilities are calibrated. Fixed in records/freeze.json.
+SWEEP_THRESHOLDS = torch.sigmoid(torch.linspace(-9.21, 9.21, 241))
+
+
+@torch.no_grad()
+def tol_pr_sweep(P: torch.Tensor, Y: torch.Tensor, roi: torch.Tensor | None = None, tol: int = 2,
+                 thresholds: torch.Tensor | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Tolerance precision/recall at every threshold (same matching rule as f1_tol<tol>).
+
+    A predicted pixel is correct if a GT pixel lies within `tol` px; a GT pixel is found if a predicted
+    pixel lies within `tol` px. Counts are pooled over all images and restricted to the ROI.
+    Returns (thresholds ascending, precision, recall).
+    """
+    dev = DEV if torch.cuda.is_available() else "cpu"
+    th = (SWEEP_THRESHOLDS if thresholds is None else thresholds).to(dev)
+    k = 2 * tol + 1
+    tp_p = torch.zeros(len(th), dtype=torch.float64, device=dev)
+    n_p = torch.zeros_like(tp_p)
+    hit = torch.zeros_like(tp_p)
+    n_y = 0.0
+    for s in range(0, len(P), 32):
+        p = P[s:s + 32].float().to(dev)
+        y = (Y[s:s + 32] > 0).float().to(dev)
+        r = torch.ones_like(y) if roi is None else (roi[s:s + 32] > 0).float().to(dev)
+        y = y * r
+        n_y += float(y.sum())
+        near_gt = F.max_pool2d(y[:, None], k, 1, tol)[:, 0]
+        for i, t in enumerate(th):
+            pred = (p >= t).float() * r
+            n_p[i] += pred.sum()
+            tp_p[i] += (pred * near_gt).sum()
+            hit[i] += (y * F.max_pool2d(pred[:, None], k, 1, tol)[:, 0]).sum()
+    prec = torch.where(n_p > 0, tp_p / n_p.clamp_min(1.0), torch.ones_like(n_p))
+    rec = hit / max(n_y, 1.0)
+    return th.cpu().numpy(), prec.cpu().numpy(), rec.cpu().numpy()
+
+
+def ap_from_sweep(prec: np.ndarray, rec: np.ndarray) -> float:
+    """Step-wise AP (sklearn convention): sum over decreasing thresholds of (R_k - R_{k-1}) * P_k."""
+    p, r = prec[::-1], rec[::-1]          # high threshold -> low threshold, recall non-decreasing
+    r_prev = np.r_[0.0, r[:-1]]
+    return float(np.sum(np.clip(r - r_prev, 0.0, None) * p))
+
+
+@torch.no_grad()
+def scores_sealed(P: torch.Tensor, Y: torch.Tensor, thr: float, roi: torch.Tensor | None = None, tol: int = 2) -> dict:
+    """Confirmatory metrics (records/freeze.json): ROI-restricted thresholded scores at the source threshold,
+    threshold-free tolerance AP (ap_tol2, the calibration guard), and supplementary full-resolution pixel AP
+    and oracle ODS-F1 (best threshold chosen on the test set itself: diagnostic only)."""
+    R = torch.ones_like(Y, dtype=torch.float32) if roi is None else (roi > 0).float()
+    pred = (P >= thr).float() * R
+    Yf = (Y > 0).float() * R
+    inter = (pred * Yf).sum().item()
+    out = dict(dice=2.0 * inter / max((pred.sum() + Yf.sum()).item(), 1.0),
+               iou=inter / max(((pred + Yf) > 0).float().sum().item(), 1.0), thr=float(thr),
+               roi_frac=float(R.mean()))
+    k = 2 * tol + 1
+    near_gt = F.max_pool2d(Yf[:, None], k, 1, tol)[:, 0]
+    near_pr = F.max_pool2d(pred[:, None], k, 1, tol)[:, 0]
+    prec = (pred * near_gt).sum().item() / max(pred.sum().item(), 1.0)
+    rec = (Yf * near_pr).sum().item() / max(Yf.sum().item(), 1.0)
+    out[f"f1_tol{tol}"] = float(2 * prec * rec / max(prec + rec, 1e-9))
+    _, pr, rc = tol_pr_sweep(P, Y, roi, tol)
+    out[f"ap_tol{tol}"] = ap_from_sweep(pr, rc)
+    out[f"ods_f1_tol{tol}"] = float(np.max(2 * pr * rc / np.maximum(pr + rc, 1e-9)))
+    m = R.numpy().ravel() > 0.5
+    y = (Y.numpy().ravel()[m] > 0).astype(np.uint8)
+    if y.any():
+        from sklearn.metrics import average_precision_score
+        out["ap_full"] = float(average_precision_score(y, P.float().numpy().ravel()[m]))
+    else:
+        out["ap_full"] = None
+    return out
+
+
+def score_eval(P: torch.Tensor, ev: tuple, thr: float) -> dict:
+    """Score one eval entry: (x, y) -> development metrics; (x, y, roi) -> sealed confirmatory metrics."""
+    if len(ev) == 3:
+        return scores_sealed(P, ev[1], thr, roi=ev[2])
+    return scores(P, ev[1], thr)
+
+
 # ---------------------------------------------------------------- training
 def train_job(cfg: dict, job: dict) -> dict:
     fp = result_path(cfg, job)

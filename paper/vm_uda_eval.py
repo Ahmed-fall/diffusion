@@ -36,7 +36,7 @@ import pandas as pd
 import torch
 from PIL import Image
 
-from . import evalsets, grid, stats
+from . import evalsets, grid, heldout, stats
 from .breakthrough_probe import (build_veto_supervision, build_vm_target_pool, ensure_source_scorer,
                                  harvest_veto_target_patches, train_and_eval_vm)
 from .common import (load_config, load_script, log, manifests_dir, read_json, read_manifest_csv, read_mask_256,
@@ -79,7 +79,7 @@ def job_result_fp(root: Path, job: dict) -> Path:
 @torch.no_grad()
 def _build_pseudo_pool_from_scorer(cfg: dict, scorer_ck_fp: Path, adapt_pairs: list[tuple[Path, Path]], out_fp: Path,
                                    conf_out_fp: Path | None = None, tau_veto: float = 0.20, dilate_px: int = 4,
-                                   tau_pos: float = 0.80):
+                                   tau_pos: float = 0.80, roi_paths: list | None = None):
     """Build standard self-training UDA pool + confidence-filtered PU self-training pool."""
     need_std = not out_fp.exists()
     need_conf = conf_out_fp is not None and not conf_out_fp.exists()
@@ -91,13 +91,17 @@ def _build_pseudo_pool_from_scorer(cfg: dict, scorer_ck_fp: Path, adapt_pairs: l
     net.eval()
     xs = np.stack([read_rgb_256(ip) for ip, _ in adapt_pairs])
     P = predict(net, torch.from_numpy(xs)).float().numpy()
+    # Sealed Stone331: no supervision off the stone surface (input ROI masks, no crack labels).
+    on = np.ones(P.shape, bool) if roi_paths is None else np.stack(
+        [np.ones(P.shape[1:], bool) if r is None else _roi_256(r) for r in roi_paths])
     if need_std:
-        ys = (P >= float(ck["thr"])).astype(np.uint8) * 255
-        ws = np.full_like(ys, 255)
+        ys = ((P >= float(ck["thr"])) & on).astype(np.uint8) * 255
+        ws = np.where(on, 255, 0).astype(np.uint8)
         save_npz_atomic(out_fp, imgs=xs, y_pure=ys, w_pure=ws)
     if need_conf:
         yc, wc = build_pseudo_conf_arrays(P, tau_veto=tau_veto, dilate_px=dilate_px, tau_pos=tau_pos)
-        save_npz_atomic(conf_out_fp, imgs=xs, y_pure=yc, w_pure=wc)
+        save_npz_atomic(conf_out_fp, imgs=xs, y_pure=np.where(on, yc, 0).astype(np.uint8),
+                        w_pure=np.where(on, wc, 0).astype(np.uint8))
     del net
     torch.cuda.empty_cache()
 
@@ -187,7 +191,56 @@ def build_vm_cutpaste_pool(
     save_npz_atomic(out_fp, imgs=np.stack(xs), y_pure=np.stack(ys), w_pure=np.stack(ws))
 
 
-def _ensure_heldout_target_eval(cfg: dict, root: Path, target: str) -> tuple[list[tuple[Path, Path]], Path]:
+def _roi_256(fp) -> np.ndarray:
+    return np.asarray(Image.open(fp).convert("L").resize((256, 256), Image.NEAREST)) > 127
+
+
+SEALED_SPLIT_SEED = 2026
+SEALED_OFFSETS = {"crkwh100": 1, "crackls315": 2, "stone331": 3}
+
+
+def sealed_group_split(rows: list[dict], seed: int, frac: float = 0.5) -> tuple[list[int], list[int]]:
+    """50/50 adapt/test split by scene group (CrackLS315 views of one scene never cross)."""
+    groups = sorted({str(r["group"]) for r in rows})
+    perm = [groups[int(i)] for i in np.random.default_rng(seed).permutation(len(groups))]
+    k = max(1, min(len(perm) - 1, int(round(len(perm) * frac))))
+    a_groups = set(perm[:k])
+    adapt = [i for i, r in enumerate(rows) if str(r["group"]) in a_groups]
+    test = [i for i, r in enumerate(rows) if str(r["group"]) not in a_groups]
+    return adapt, test
+
+
+def _sealed_target(cfg: dict, root: Path, target: str):
+    """Sealed held-out target: unseal (needs records/freeze.json), split by scene group, cache the test set
+    with its ROI. Adaptation reads only the unlabelled adapt images (GT paths feed the post-hoc audit only)."""
+    freeze = read_json(heldout.FREEZE) if heldout.FREEZE.exists() else {}
+    imgs, masks, rois = heldout.load_sealed(cfg, target)  # raises while sealed
+    cdir = work_dir(cfg) / "cache" / "heldout_sealed"
+    rows = read_json(cdir / f"{target}_pairs.json")
+    names = [str(k) for k in np.load(cdir / f"{target}.npz")["names"]]
+    if [r["key"] for r in rows] != names or len(rows) != len(imgs):
+        raise RuntimeError(f"{target}: pairs.json and cache disagree")
+    adapt_idx, test_idx = sealed_group_split(rows, int(freeze.get("split_seed", SEALED_SPLIT_SEED))
+                                             + SEALED_OFFSETS[target])
+    ga = {rows[i]["group"] for i in adapt_idx}
+    if ga & {rows[i]["group"] for i in test_idx}:
+        raise RuntimeError(f"{target}: scene group leakage between adapt and test")
+    ev_fp = root / "evalsets" / f"{target}_test.npz"
+    if not ev_fp.exists():
+        save_npz_atomic(ev_fp, imgs=imgs[test_idx], masks=masks[test_idx], roi=rois[test_idx])
+        write_json(root / "evalsets" / f"{target}_split.json",
+                   dict(adapt=[rows[i]["key"] for i in adapt_idx], test=[rows[i]["key"] for i in test_idx],
+                        n_adapt_groups=len(ga), mask_key=freeze.get("mask_key")))
+        log(f"[vm-eval] cached SEALED {target}_test: {len(test_idx)} imgs, adapt {len(adapt_idx)}")
+    adapt_pairs = [(Path(rows[i]["img"]), Path(rows[i]["gt"])) for i in adapt_idx]
+    roi_paths = [Path(rows[i]["roi"]) if rows[i].get("roi") else None for i in adapt_idx]
+    return adapt_pairs, ev_fp, (roi_paths if any(r is not None for r in roi_paths) else None)
+
+
+def _ensure_heldout_target_eval(cfg: dict, root: Path, target: str):
+    """Returns (adapt_pairs, test_npz, adapt_roi_paths or None)."""
+    if target in heldout.NAMES:
+        return _sealed_target(cfg, root, target)
     adapt_pairs, test_pairs = get_target_split(cfg, target)
     ev_fp = root / "evalsets" / f"{target}_test.npz"
     if not ev_fp.exists():
@@ -195,16 +248,19 @@ def _ensure_heldout_target_eval(cfg: dict, root: Path, target: str) -> tuple[lis
         ty = np.stack([evalsets.read_gt_256(b) for _, b in test_pairs])
         save_npz_atomic(ev_fp, imgs=tx, masks=ty)
         log(f"[vm-eval] cached {target}_test: {len(test_pairs)} held-out pairs ({ty.mean() * 100:.2f}% crack px)")
-    return adapt_pairs, ev_fp
+    return adapt_pairs, ev_fp, None
 
 
 def build_jobs(cfg: dict, reps: list[int], n: int, seeds: list[int], models: list[str],
-               targets: list[str]) -> list[dict]:
+               targets: list[str], arms: list[str] | None = None) -> list[dict]:
+    keep = (lambda a: True) if not arms else (lambda a: a in set(arms))
     jobs = []
     for rep in reps:
         for model in models:
             for seed in seeds:
                 for arm, enc, src_pool_name in SOURCE_ARMS:
+                    if not keep(arm):
+                        continue
                     jobs.append(dict(
                         kind="source", arm=arm, target="all", rep=int(rep), n=int(n),
                         model=model, encoder=enc, seed=int(seed), src_pool=src_pool_name,
@@ -215,6 +271,8 @@ def build_jobs(cfg: dict, reps: list[int], n: int, seeds: list[int], models: lis
             for model in models:
                 for seed in seeds:
                     for arm, enc, src_pool_name, tgt_kind in TARGET_ARMS:
+                        if not keep(arm):
+                            continue
                         jobs.append(dict(
                             kind="target", arm=arm, target=tgt, rep=int(rep), n=int(n),
                             model=model, encoder=enc, seed=int(seed), src_pool=src_pool_name,
@@ -227,10 +285,11 @@ def build_jobs(cfg: dict, reps: list[int], n: int, seeds: list[int], models: lis
 def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], n_pool: int = 500, sigma_d: float = 4.0):
     """Build held-out target test sets, replicate source scorers, and all target veto/pseudo pools."""
     root = vm_root(cfg)
-    adapt_by_tgt = {}
+    adapt_by_tgt, roi_by_tgt = {}, {}
     for tgt in targets:
-        adapt_pairs, _ = _ensure_heldout_target_eval(cfg, root, tgt)
+        adapt_pairs, _, roi_paths = _ensure_heldout_target_eval(cfg, root, tgt)
         adapt_by_tgt[tgt] = adapt_pairs
+        roi_by_tgt[tgt] = roi_paths
 
     audit_rows = []
     for rep in reps:
@@ -255,7 +314,8 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], n_pool
 
         for tgt in targets:
             bgs, psrc, vmeta = harvest_veto_target_patches(
-                cfg, scorer_ck, tgt, adapt_by_tgt[tgt], root / "veto_bgs" / f"rep{rep}"
+                cfg, scorer_ck, tgt, adapt_by_tgt[tgt], root / "veto_bgs" / f"rep{rep}",
+                roi_paths=roi_by_tgt[tgt],
             )
             audit_rows.append(dict(rep=rep, n=n, **vmeta))
             pdir = root / "pools" / f"rep{rep}_N{n}"
@@ -265,6 +325,7 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], n_pool
             _build_pseudo_pool_from_scorer(
                 cfg, scorer_ck, adapt_by_tgt[tgt], pdir / f"{tgt}_pseudo.npz",
                 conf_out_fp=pdir / f"{tgt}_pseudo_conf.npz", tau_veto=tv, dilate_px=dp, tau_pos=tp,
+                roi_paths=roi_by_tgt[tgt],
             )
 
             # 2) Vetoed clean target backgrounds only (no synthetic cracks)
@@ -312,7 +373,10 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
     def get_tgt_eval(tgt: str):
         if tgt not in tgt_eval_cache:
             z = np.load(root / "evalsets" / f"{tgt}_test.npz")
-            tgt_eval_cache[tgt] = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["masks"]))
+            ev = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["masks"]))
+            if "roi" in z.files:  # sealed target -> scored with seg.scores_sealed (ROI, ap_tol2)
+                ev = ev + (torch.from_numpy(z["roi"]),)
+            tgt_eval_cache[tgt] = ev
         return tgt_eval_cache[tgt]
 
     def get_val(rep: int):

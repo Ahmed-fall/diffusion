@@ -512,5 +512,70 @@ class TestHeldoutSeal(unittest.TestCase):
             heldout.FREEZE = old
 
 
+class TestSealedConfirmation(unittest.TestCase):
+    def test_group_split_is_deterministic_and_leak_free(self):
+        from paper.vm_uda_eval import sealed_group_split
+        rows = [dict(key=f"{s:04d}-{v}", group=f"{s:04d}") for s in range(40) for v in range(1, s % 4 + 2)]
+        a1, t1 = sealed_group_split(rows, 2028)
+        a2, t2 = sealed_group_split(rows, 2028)
+        self.assertEqual((a1, t1), (a2, t2))
+        self.assertEqual(sorted(a1 + t1), list(range(len(rows))))
+        self.assertFalse({rows[i]["group"] for i in a1} & {rows[i]["group"] for i in t1})
+
+    def test_scores_sealed_roi_and_tolerance_ap(self):
+        import torch
+        from paper.seg import scores_sealed
+        Y = torch.zeros((2, 32, 32), dtype=torch.uint8)
+        Y[:, 4:20, 5] = 1                      # 1-px crack inside the ROI
+        roi = torch.zeros_like(Y)
+        roi[:, :, :16] = 1
+        P = torch.full((2, 32, 32), 0.05)
+        P[:, 4:20, 6] = 0.9                    # prediction 1 px off the skeleton
+        P[:, :, 20:] = 0.99                    # confident garbage outside the ROI
+        sc = scores_sealed(P, Y, 0.5, roi=roi)
+        self.assertAlmostEqual(sc["f1_tol2"], 1.0, places=6)
+        self.assertGreater(sc["ap_tol2"], 0.99)  # tolerance AP forgives the 1-px offset
+        self.assertLess(sc["ap_full"], 0.2)      # pixel-exact AP does not
+        # monotone recalibration (power transform) barely moves tolerance AP
+        sc2 = scores_sealed(P ** 3, Y, 0.5, roi=roi)
+        self.assertAlmostEqual(sc["ap_tol2"], sc2["ap_tol2"], places=2)
+
+    def test_fixed_sequence_gating_and_guard(self):
+        import pandas as pd
+        from paper.confirm import fixed_sequence
+        fz = dict(grid=dict(replicates=12), primary=dict(
+            arm="A", alpha=0.05, models=["m1", "m2"], guard=dict(metric="ap_tol2", min_delta=0.0)))
+        rng = np.random.default_rng(0)
+        rows_f, rows_g = [], []
+        effects = {"B1": (0.05, 0.01), "B2": (0.05, -0.01), "B3": (0.05, 0.01)}  # B2 fails the AP guard
+        for rep in range(12):
+            for model in ["m1", "m2"]:
+                for seed in range(3):
+                    base = rng.normal(0.5, 0.02)
+                    rows_f.append(dict(arm="A", rep=rep, model=model, seed=seed, f1_tol2=base))
+                    rows_g.append(dict(arm="A", rep=rep, model=model, seed=seed, ap_tol2=0.3))
+                    for b, (df1, dap) in effects.items():
+                        rows_f.append(dict(arm=b, rep=rep, model=model, seed=seed,
+                                           f1_tol2=base - df1 + rng.normal(0, 0.005)))
+                        rows_g.append(dict(arm=b, rep=rep, model=model, seed=seed, ap_tol2=0.3 - dap))
+        tiers = [dict(name="T1", vs="B1"), dict(name="T2", vs="B2"), dict(name="T3", vs="B3")]
+        out = fixed_sequence(tiers, pd.DataFrame(rows_f), pd.DataFrame(rows_g), fz)
+        self.assertEqual([r["confirmed"] for r in out], [True, False, False])
+        self.assertFalse(out[1]["guard_ok"])
+        self.assertFalse(out[2]["tested"])     # gate closed after T2, even though T3 would pass
+
+    def test_freeze_matches_config_and_code(self):
+        from paper import vm_uda_eval
+        fz = common.read_json(common.ROOT / "records" / "freeze.json")
+        cfg = common.load_config(common.ROOT / "configs/paper/confirm.yaml")
+        self.assertEqual(int(fz["grid"]["replicates"]), int(cfg["splits"]["replicates"]))
+        self.assertEqual(fz["targets"], ["crkwh100", "crackls315", "stone331"])
+        known = {a for a, *_ in vm_uda_eval.SOURCE_ARMS} | {a for a, *_ in vm_uda_eval.TARGET_ARMS}
+        self.assertTrue(set(fz["arms"]["source"] + fz["arms"]["target"]) <= known)
+        used = {fz["primary"]["arm"]} | {t["vs"] for t in fz["primary"]["tiers"]} | {x for p in fz["secondary_pairs"] for x in p}
+        self.assertTrue(used <= set(fz["arms"]["source"] + fz["arms"]["target"]))
+        self.assertEqual(fz["data"]["mask_key"], "masks_any")
+
+
 if __name__ == "__main__":
     unittest.main()

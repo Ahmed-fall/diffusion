@@ -1,0 +1,93 @@
+{
+  "protocol": "vm_uda_sealed_confirmation_v1",
+  "frozen_date": "2026-12-15",
+  "commit": "the git commit that adds this file (verified by `python -m paper.confirm check`)",
+  "statement": "Fixed before any model has seen CRKWH100, CrackLS315 or Stone331. The sealed sets are scored once, under exactly this specification and the code at the freeze commit. Every number in report_confirmatory.md is reported whatever the outcome. Any deviation is listed as a deviation in the paper.",
+
+  "method_under_test": "VM-UDA as developed on the development targets (paper/vm_uda_eval.py, paper/breakthrough_probe.py at the freeze commit): CoRe-Edge counterfactual cracks rendered onto unlabelled target patches, supervised through the veto mask W_pure built from the source scorer (tau_veto = max(0.20, 0.40*thr_src), dilation 4 px, per-patch 0.90 quantile floor, no positive anchors), mixed 50% labelled source / 25% source counterfactuals / 25% target pool. No hyperparameter was changed for the confirmation.",
+
+  "targets": ["crkwh100", "crackls315", "stone331"],
+  "data": {
+    "source": "CRACK500, N = 50 labelled images per replicate",
+    "replicates": "12 fresh replicates (configs/paper/confirm.yaml, split seed 20270) owning disjoint CRACK500 source photos; none of the development replicates or their generators is reused",
+    "validation": "per replicate, 24 photo-disjoint images from the official CRACK500 val split (preregistration: <= 50); used for checkpoint and threshold selection only",
+    "mask_key": "masks_any",
+    "mask_rule": "Held-out ground truth is 1-px crack skeletons at 512/1024 px. masks_any marks a 256x256 pixel as crack if any source pixel inside it is crack (box downsampling), which keeps skeletons connected; nearest downsampling breaks them.",
+    "split_rule": "Per target, 50/50 adapt/test split by scene group (seed 2026 + target offset 1/2/3). CrackLS315 groups are scenes (121 groups; up to 4 views each), so no scene is in both halves; CRKWH100 and Stone331 groups are single images. Adapt images are used without labels; their GT is read only by the post-hoc veto audit.",
+    "roi_rule": "Stone331 ships an input surface mask (Stone331_mask, no crack labels). It is used identically by every arm: (i) harvesting keeps only 256-px crops with >= 98% surface pixels from a 7x7 grid; (ii) pseudo-label pools get zero loss weight off the surface; (iii) all metrics are computed inside the surface only. CRKWH100 and CrackLS315 have no ROI; their harvesting rule is the unchanged development rule."
+  },
+
+  "grid": {
+    "replicates": 12,
+    "n": 50,
+    "seeds": [0, 1, 2, 3, 4],
+    "models": ["mobilenetv3_unet", "resnet18_unet"],
+    "n_pool": 500,
+    "sigma_d": 4.0
+  },
+  "arms": {
+    "source": ["source_core_edge_ccicenc", "source_iad_cpl_ccicenc"],
+    "target": ["target_vm_core_edge", "target_vm_iad", "target_pseudo_conf", "target_vm_cutpaste",
+               "target_vm_negonly", "target_unvetoed"]
+  },
+
+  "metrics": {
+    "f1_tol2": "F1 with 2-px tolerance at the threshold chosen on the replicate's CRACK500 val set (no target labels), pooled over pixels of all test images, inside the ROI",
+    "ap_tol2": "Threshold-free tolerance AP: precision/recall with the same 2-px matching rule at 241 logit-spaced thresholds from 1e-4 to 1-1e-4, step-wise AP (seg.tol_pr_sweep / seg.ap_from_sweep)",
+    "ap_full": "Pixel-exact AP over all ROI pixels at 256x256 (no subsampling). Supplementary.",
+    "ods_f1_tol2": "Best F1@tol2 over the sweep, threshold picked on the test set itself. Oracle diagnostic only, never a claim.",
+    "pooled": "Mean over the 3 targets of one run (source arms are one run evaluated on all targets; target arms are one run per target, paired by replicate, model and seed)"
+  },
+
+  "primary": {
+    "arm": "target_vm_core_edge",
+    "endpoint": "pooled f1_tol2",
+    "unit": "replicate: delta averaged over 5 seeds and both backbones inside each replicate -> 12 values",
+    "models": ["mobilenetv3_unet", "resnet18_unet"],
+    "test": "two-sided one-sample t-test on the 12 replicate deltas (df = 11)",
+    "alpha": 0.05,
+    "multiplicity": "fixed-sequence (hierarchical) testing: each tier is tested at the full alpha only if every earlier tier was confirmed; family-wise error <= 0.05",
+    "guard": {
+      "metric": "ap_tol2",
+      "min_delta": 0.0,
+      "rule": "a tier is confirmed only if its F1 test is significant with a positive delta AND the mean replicate delta in pooled ap_tol2 is >= 0 (rules out a pure threshold-calibration win)"
+    },
+    "tiers": [
+      {"name": "T1_generative_vs_cutpaste", "vs": "target_vm_cutpaste",
+       "claim": "rendered counterfactual cracks beat cut-paste of real source cracks under the identical veto mask"},
+      {"name": "T2_adaptation_vs_source", "vs": "source_core_edge_ccicenc",
+       "claim": "VM-UDA beats the same source model without adaptation"},
+      {"name": "T3_vs_confidence_pseudo_labels", "vs": "target_pseudo_conf",
+       "claim": "VM-UDA beats confidence-filtered self-training with an ignore band (strongest PU self-training control)"}
+    ],
+    "power_note": "Projected from the 5 development replicates (records/power: paper.confirm seedvar). With R=12 and both backbones averaged, tier 1 has high power; tiers 2-3 are roughly 60-85%. Projections are uncertain because they rest on 5 replicates."
+  },
+
+  "secondary_pairs": [
+    ["target_vm_core_edge", "target_vm_cutpaste"],
+    ["target_vm_core_edge", "source_core_edge_ccicenc"],
+    ["target_vm_core_edge", "target_pseudo_conf"],
+    ["target_vm_core_edge", "target_vm_negonly"],
+    ["target_vm_core_edge", "target_unvetoed"],
+    ["target_vm_iad", "source_iad_cpl_ccicenc"],
+    ["target_vm_iad", "target_vm_cutpaste"],
+    ["target_vm_iad", "target_vm_core_edge"]
+  ],
+  "secondary_rule": "Per target and per backbone, plus pooled per backbone, for f1_tol2, ap_tol2, ap_full and ods_f1_tol2: replicate-level t-test p and hierarchical-bootstrap 95% CI, described as exploratory, no multiplicity claim.",
+
+  "procedure": [
+    "git pull (the freeze commit)",
+    "python -m paper.run splits --config configs/paper/confirm.yaml",
+    "python -m paper.run audit --config configs/paper/confirm.yaml",
+    "python -m paper.run evalsets --config configs/paper/confirm.yaml",
+    "python -m paper.confirm link_shared --config configs/paper/confirm.yaml",
+    "python -m paper.run generators --config configs/paper/confirm.yaml --phase C",
+    "python -m paper.run iad --config configs/paper/confirm.yaml --phase C",
+    "python -m paper.run pools --config configs/paper/confirm.yaml --phase C",
+    "python -m paper.heldout build --config configs/paper/confirm.yaml",
+    "python -m paper.heldout audit --config configs/paper/confirm.yaml   (must PASS)",
+    "python -m paper.confirm run --config configs/paper/confirm.yaml --workers 6",
+    "cat experiments/paper_confirm/confirm/report_confirmatory.md"
+  ],
+  "if_a_job_crashes": "Rerunning `paper.confirm run` resumes from cached results; a crash is not a new look at the data. No code, hyperparameter or arm may change after the first sealed job starts; a bug fix that would change results is reported as a deviation together with the pre-fix numbers."
+}

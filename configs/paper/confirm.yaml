@@ -1,0 +1,38 @@
+# Sealed confirmatory run of VM-UDA (protocol: records/freeze.json).
+# Fresh, symmetric replicates in their own work/manifest dirs: the development replicates
+# (experiments/paper, data/manifests/paper) are not touched and not reused.
+#
+# Order on the workstation (see records/freeze.json "procedure"):
+#   python -m paper.run splits     --config configs/paper/confirm.yaml
+#   python -m paper.run audit      --config configs/paper/confirm.yaml
+#   python -m paper.run evalsets   --config configs/paper/confirm.yaml
+#   python -m paper.confirm link_shared --config configs/paper/confirm.yaml   # reuse CCIC encoders
+#   python -m paper.run generators --config configs/paper/confirm.yaml --phase C
+#   python -m paper.run iad        --config configs/paper/confirm.yaml --phase C
+#   python -m paper.run pools      --config configs/paper/confirm.yaml --phase C
+#   python -m paper.heldout build  --config configs/paper/confirm.yaml
+#   python -m paper.confirm run    --config configs/paper/confirm.yaml --workers 6
+#   python -m paper.confirm report --config configs/paper/confirm.yaml
+
+inherit: iad.yaml
+work_dir: experiments/paper_confirm
+manifests_dir: data/manifests/paper_confirm
+all_phases: ["C"]
+
+splits:
+  replicates: 12             # R = 12 (df = 11), fixed by the power analysis in records/freeze.json
+  n_levels: [50]
+  primary_n: 50
+  val_size: 24               # per-replicate, photo-disjoint, from the official val split (prereg: <= 50)
+  train_pool_min: 140        # spread all usable train photos over the 12 replicates
+  seed: 20270                # new seed: none of these label subsets has ever been drawn
+
+cross_datasets: []           # the confirmation scores only the sealed targets (+ CRACK500 retention)
+
+phases:
+  "C":
+    arms:
+      # Only used to build the per-replicate generators and source pools the VM-UDA arms need.
+      - {arm: core_edge_ccicenc_strong, pool: core_edge, encoder: ccic, n_levels: primary}
+      - {arm: iad_cpl_ccicenc_strong, pool: iad_cpl, encoder: ccic, n_levels: primary}
+    comparisons: []

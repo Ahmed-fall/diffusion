@@ -86,7 +86,9 @@ def build(cfg: dict) -> dict:
     test.to_csv(out / "test.csv", index=False)
     val_ok.to_csv(out / "val_full.csv", index=False)
 
-    reps_train = assign_parents(train_ok, n_rep, max(levels), rng)
+    # train_pool_min (confirmation config) spreads all usable photos over the replicates instead of
+    # stopping at max(levels), so small-N subsets still cover many photos when R is large.
+    reps_train = assign_parents(train_ok, n_rep, max(max(levels), int(sp.get("train_pool_min", 0))), rng)
     reps_val = assign_parents(val_ok, n_rep, val_size, rng)
     used_val_par = set().union(*(set(rv["parent"]) for rv in reps_val))
     val_holdout = val_ok[~val_ok["parent"].isin(used_val_par)].reset_index(drop=True)
