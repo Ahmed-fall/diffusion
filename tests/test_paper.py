@@ -576,6 +576,22 @@ class TestSealedConfirmation(unittest.TestCase):
         self.assertTrue(used <= set(fz["arms"]["source"] + fz["arms"]["target"]))
         self.assertEqual(fz["data"]["mask_key"], "masks_any")
 
+        # Verify load_sealed() actually resolves nested freeze["data"]["mask_key"] == "masks_any"
+        from paper import heldout
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "cache" / "heldout_sealed"
+            cdir.mkdir(parents=True, exist_ok=True)
+            common.save_npz_atomic(
+                cdir / "crkwh100.npz",
+                imgs=np.zeros((2, 8, 8, 3), np.uint8),
+                masks=np.zeros((2, 8, 8), np.uint8),
+                masks_any=np.ones((2, 8, 8), np.uint8),
+                roi=np.ones((2, 8, 8), np.uint8),
+                names=np.array(["a", "b"]),
+            )
+            _, loaded_m, _ = heldout.load_sealed({"work_dir": td}, "crkwh100")
+            self.assertEqual(int(loaded_m.sum()), 2 * 8 * 8)
+
 
 if __name__ == "__main__":
     unittest.main()

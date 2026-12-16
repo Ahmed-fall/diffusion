@@ -4,6 +4,24 @@
   "commit": "the git commit that adds this file (verified by `python -m paper.confirm check`)",
   "statement": "Fixed before any model has seen CRKWH100, CrackLS315 or Stone331. The sealed sets are scored once, under exactly this specification and the code at the freeze commit. Every number in report_confirmatory.md is reported whatever the outcome. Any deviation is listed as a deviation in the paper.",
 
+  "amendments": [
+    {
+      "id": "A1",
+      "date": "2026-12-16",
+      "type": "implementation bug fix (scoring only); no change to method, data, grid, arms, metrics or tests",
+      "problem": "At the original freeze commit (5963ed5), heldout.load_sealed read freeze['mask_key'] at the top level, but this file stores it as data.mask_key. The loader therefore fell back to 'masks' (nearest-downsampled skeletons) instead of the specified 'masks_any'. The first sealed run (run 1) was scored against 'masks' and so deviates from data.mask_rule.",
+      "fix": "load_sealed and vm_uda_eval._sealed_target resolve data.mask_key; a unit test checks that load_sealed returns masks_any under this file.",
+      "why_rerun_is_not_a_second_look": "Training never reads target ground truth (adapt images are used without labels; the veto audit is post-hoc). Generators, source pools, veto harvests and target pools are reused unchanged from run 1. Only the 2400 training-and-scoring jobs are repeated with the same seeds, so the rerun corrects the scoring and does not re-test a modified hypothesis.",
+      "reporting": "Run 2 (masks_any) is the confirmatory result. Run 1 (masks) is reported in full in the supplement as a protocol deviation, with its primary table.",
+      "run1_primary_as_scored": {
+        "T1_generative_vs_cutpaste": {"delta_f1_tol2": 0.0394, "p": 0.0000, "wins": "12/12", "confirmed": true},
+        "T2_adaptation_vs_source": {"delta_f1_tol2": 0.0387, "p": 0.0000, "wins": "12/12", "confirmed": true},
+        "T3_vs_confidence_pseudo_labels": {"delta_f1_tol2": 0.0337, "p": 0.0055, "wins": "10/12", "confirmed": true}
+      },
+      "also_added": "descriptive CRACK500-test retention table in the report (no test); DeepCrack zip lookup path for the development cross-sets (not used by the confirmation)"
+    }
+  ],
+
   "method_under_test": "VM-UDA as developed on the development targets (paper/vm_uda_eval.py, paper/breakthrough_probe.py at the freeze commit): CoRe-Edge counterfactual cracks rendered onto unlabelled target patches, supervised through the veto mask W_pure built from the source scorer (tau_veto = max(0.20, 0.40*thr_src), dilation 4 px, per-patch 0.90 quantile floor, no positive anchors), mixed 50% labelled source / 25% source counterfactuals / 25% target pool. No hyperparameter was changed for the confirmation.",
 
   "targets": ["crkwh100", "crackls315", "stone331"],

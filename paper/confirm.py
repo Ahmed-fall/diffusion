@@ -238,6 +238,23 @@ def stage_report(cfg: dict, B: int = 10000) -> Path:
             continue
         lines.append(f"| {arm} | {model} | {g.f1_tol2.mean():.4f} | {g.ap_tol2.mean():.4f} | "
                      f"{g.ap_full.mean():.4f} | {g.ods_f1_tol2.mean():.4f} |")
+
+    # Source CRACK500 retention (descriptive: verifies zero catastrophic forgetting)
+    c5_rows = []
+    for fp in sorted((root / "results").glob("*/*.json")):
+        r = read_json(fp)
+        m = r["meta"]
+        sc = r["test"].get("crack500_test")
+        if sc is not None:
+            c5_rows.append(dict(arm=m["arm"], target=m["target"], rep=int(m["rep"]),
+                                model=m["model"], seed=int(m["seed"]), c5_dice=float(sc["dice"])))
+    if c5_rows:
+        c5df = pd.DataFrame(c5_rows)
+        lines += ["", "## Source retention (CRACK500 test Dice; mean over replicates x seeds)", "",
+                  "| arm | target | model | CRACK500 Dice | n |", "|---|---|---|---|---|"]
+        for (arm, tgt, model), g in c5df.groupby(["arm", "target", "model"]):
+            lines.append(f"| {arm} | {tgt} | {model} | {g.c5_dice.mean():.4f} | {len(g)} |")
+
     audit = root / "veto_audit.csv"
     if audit.exists():
         lines += ["", f"Veto audit (post-hoc, target GT never used in training): `{audit}`"]

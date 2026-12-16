@@ -216,6 +216,7 @@ def _deepcrack_zip(cfg: dict | None = None) -> Path | None:
     cand = [ROOT / "data" / "raw" / "DeepCrack.zip"]
     if cfg is not None:
         cand.append(work_dir(cfg) / "cache" / "raw_ext" / "DeepCrack.zip")
+    cand.append(ROOT / "experiments" / "paper" / "cache" / "raw_ext" / "DeepCrack.zip")
     for p in cand:
         if p.exists():
             return p
@@ -326,7 +327,7 @@ def load_sealed(cfg: dict, name: str, mask_key: str | None = None):
     if not FREEZE.exists():
         raise PermissionError("held-out sets are sealed: create records/freeze.json (freeze commit) first")
     freeze = json.load(open(FREEZE))
-    mk = mask_key or freeze.get("mask_key", "masks")
+    mk = mask_key or freeze.get("mask_key") or freeze.get("data", {}).get("mask_key") or "masks"
     z = np.load(work_dir(cfg) / "cache" / "heldout_sealed" / f"{name}.npz")
     if mk not in z.files:
         raise KeyError(f"{name}.npz has no mask key '{mk}' (keys {z.files})")

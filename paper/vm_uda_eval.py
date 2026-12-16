@@ -230,7 +230,8 @@ def _sealed_target(cfg: dict, root: Path, target: str):
         save_npz_atomic(ev_fp, imgs=imgs[test_idx], masks=masks[test_idx], roi=rois[test_idx])
         write_json(root / "evalsets" / f"{target}_split.json",
                    dict(adapt=[rows[i]["key"] for i in adapt_idx], test=[rows[i]["key"] for i in test_idx],
-                        n_adapt_groups=len(ga), mask_key=freeze.get("mask_key")))
+                        n_adapt_groups=len(ga),
+                        mask_key=freeze.get("mask_key") or freeze.get("data", {}).get("mask_key")))
         log(f"[vm-eval] cached SEALED {target}_test: {len(test_idx)} imgs, adapt {len(adapt_idx)}")
     adapt_pairs = [(Path(rows[i]["img"]), Path(rows[i]["gt"])) for i in adapt_idx]
     roi_paths = [Path(rows[i]["roi"]) if rows[i].get("roi") else None for i in adapt_idx]
