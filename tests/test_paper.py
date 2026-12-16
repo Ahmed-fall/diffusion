@@ -593,5 +593,73 @@ class TestSealedConfirmation(unittest.TestCase):
             self.assertEqual(int(loaded_m.sum()), 2 * 8 * 8)
 
 
+class TestExploreDACSOracle(unittest.TestCase):
+    """Post-freeze exploratory references (paper/explore.py)."""
+
+    def test_classmix_and_mix_weights(self):
+        import torch
+        from paper import explore
+        ys = torch.zeros(2, 1, 8, 8); ys[:, :, 3, :] = 1
+        m = explore.classmix_mask(ys, "fg")
+        self.assertTrue(torch.equal(m, ys))
+        g = torch.Generator().manual_seed(0)
+        mr = explore.classmix_mask(ys, "random", g)
+        for i in range(2):  # each image takes either exactly the crack pixels or exactly the background
+            self.assertTrue(torch.equal(mr[i], ys[i]) or torch.equal(mr[i], 1 - ys[i]))
+        xs, xt = torch.ones(2, 3, 8, 8), torch.zeros(2, 3, 8, 8)
+        yt = torch.zeros(2, 1, 8, 8); yt[:, :, 6, 6] = 1
+        roi = torch.ones(2, 1, 8, 8); roi[:, :, :, 0] = 0
+        q = torch.tensor([0.25, 0.75])
+        x, y, w = explore.dacs_mix(xs, ys, xt, yt, roi, q, m)
+        self.assertTrue(torch.equal(x[:, :1], m))                    # source pixels pasted only under the mask
+        self.assertEqual(float(y[0, 0, 3, 2]), 1.0)                  # source label kept
+        self.assertEqual(float(y[0, 0, 6, 6]), 1.0)                  # target pseudo-label kept
+        self.assertEqual(float(w[0, 0, 3, 0]), 1.0)                  # source pixel: weight 1 even off target ROI
+        self.assertAlmostEqual(float(w[1, 0, 5, 5]), 0.75)           # target pixel: weight q
+        self.assertEqual(float(w[0, 0, 5, 0]), 0.0)                  # target pixel off ROI: no loss
+
+    def test_confidence_weight_and_ema(self):
+        import torch
+        from paper import explore
+        p = torch.full((1, 1, 4, 4), 0.99); p[0, 0, 0, :] = 0.6
+        roi = torch.ones(1, 1, 4, 4)
+        self.assertAlmostEqual(float(explore.confidence_weight(p, roi)), 12 / 16)
+        roi[0, 0, 0, :] = 0  # unconfident row off the ROI is not counted
+        self.assertAlmostEqual(float(explore.confidence_weight(p, roi)), 1.0)
+        # DACS mixed loss: an exact prediction costs ~0 whatever q is, and q scales the loss of a
+        # target-only image (it must not cancel out of either term)
+        yb = torch.zeros(1, 1, 8, 8); yb[:, :, 2:6, 2:6] = 1.0
+        lg_exact = torch.where(yb > 0.5, torch.full_like(yb, 10.0), torch.full_like(yb, -10.0))
+        q4 = torch.tensor([0.4])
+        self.assertLess(float(explore.dacs_mixed_loss(lg_exact, yb, torch.full_like(yb, 0.4), q4)), 0.01)
+        lg_bad = torch.zeros_like(yb)
+        l_full = float(explore.dacs_mixed_loss(lg_bad, yb, torch.ones_like(yb), torch.tensor([1.0])))
+        l_q = float(explore.dacs_mixed_loss(lg_bad, yb, torch.full_like(yb, 0.25), torch.tensor([0.25])))
+        self.assertAlmostEqual(l_q, 0.25 * l_full, places=5)
+        s, t = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+        explore.ema_update(t, s, it=0)  # first step copies the student (alpha_0 = 0)
+        self.assertTrue(torch.allclose(t.weight, s.weight))
+        old = t.weight.clone()
+        with torch.no_grad():
+            s.weight.add_(1.0)
+        explore.ema_update(t, s, it=1000)  # alpha capped at 0.99
+        self.assertTrue(torch.allclose(t.weight, 0.99 * old + 0.01 * s.weight))
+
+    def test_jobs_split_and_gap(self):
+        from paper import explore
+        fz = json.load(open(common.ROOT / "records" / "freeze.json"))
+        jobs = explore.build_jobs(fz, 50)
+        self.assertEqual(sum(j["kind"] == "dacs" for j in jobs), 12 * 3 * 2 * 5)
+        self.assertEqual(sum(j["kind"] == "oracle" for j in jobs), 3 * 2 * 5)
+        self.assertEqual(len({(j["arm"], j["name"]) for j in jobs}), len(jobs))
+        rows = [dict(key=f"s{i // 3}-{i % 3}", group=f"s{i // 3}") for i in range(60)]
+        adapt = list(range(0, 60, 2)) + list(range(1, 60, 6))
+        tr, va = explore.oracle_split(rows, sorted(adapt), seed=1)
+        self.assertEqual(set(tr) | set(va), set(adapt))
+        self.assertFalse({rows[i]["group"] for i in tr} & {rows[i]["group"] for i in va})
+        self.assertAlmostEqual(explore.gap_closed(0.3, 0.2, 0.6), 0.25)
+        self.assertTrue(np.isnan(explore.gap_closed(0.3, 0.6, 0.5)))
+
+
 if __name__ == "__main__":
     unittest.main()
