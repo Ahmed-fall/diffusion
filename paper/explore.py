@@ -59,7 +59,7 @@ from .vm_uda_eval import SEALED_OFFSETS, SEALED_SPLIT_SEED, sealed_group_split, 
 
 DACS_ARM = "explore_dacs"
 ORACLE_ARM = "explore_oracle"
-CONF_TAU = 0.968   # DACS confidence threshold
+CONF_TAU = 0.80    # Dev-calibrated on deepcrack (0.891) & cfd (0.908) for BCE+Dice soft-label models (0.968 gave q=0.000)
 EMA_ALPHA = 0.99   # DACS EMA decay
 ORACLE_VAL_FRAC = 0.2
 ORACLE_SPLIT_SEED = 4040
@@ -199,8 +199,11 @@ def train_and_eval_dacs(cfg, out_json, rx, ry, vx, vy, eval_dict, model, encoder
                 best_vd, best_thr = vd, thr
                 best_st = {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}
     student.load_state_dict(best_st)
+    k5 = max(1, len(q_log) // 5)
     res = dict(meta=meta or {}, val_dice=best_vd, thr=best_thr, seconds=round(time.perf_counter() - t0, 1),
-               dacs=dict(mix_mode=mix_mode, conf_tau=CONF_TAU, ema=EMA_ALPHA, mean_q=float(np.mean(q_log))),
+               dacs=dict(mix_mode=mix_mode, conf_tau=CONF_TAU, ema=EMA_ALPHA,
+                         mean_q=float(np.mean(q_log)), q_early=float(np.mean(q_log[:k5])),
+                         q_late=float(np.mean(q_log[-k5:]))),
                test={})
     for name, ev in eval_dict.items():
         res["test"][name] = score_eval(predict(student, ev[0]), ev, best_thr)
@@ -390,8 +393,12 @@ def stage_report(cfg: dict, B: int = 10000) -> Path:
                         if r:
                             L.append(f"| {a} | {b} | {tgt} | {lab} | {m} | {r['delta']:+.4f} | "
                                      f"[{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |")
-        qs = [read_json(fp)["dacs"]["mean_q"] for fp in (root / "results" / DACS_ARM).glob("*.json")]
-        L += ["", f"Mean DACS confidence weight q over training: {np.mean(qs):.3f} ({len(qs)} runs)."]
+        d_meta = [read_json(fp)["dacs"] for fp in (root / "results" / DACS_ARM).glob("*.json")]
+        qs = [d["mean_q"] for d in d_meta]
+        qe = [d.get("q_early", float("nan")) for d in d_meta]
+        ql = [d.get("q_late", float("nan")) for d in d_meta]
+        L += ["", f"DACS confidence weight q (conf_tau={d_meta[0]['conf_tau']}): mean={np.mean(qs):.3f}, "
+                  f"early={np.nanmean(qe):.3f}, late={np.nanmean(ql):.3f} ({len(qs)} runs)."]
 
     if not orc.empty:
         L += ["", "## Target-supervised oracle (uses target labels; a ceiling, not a competitor)", "",
