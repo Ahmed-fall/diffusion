@@ -661,5 +661,122 @@ class TestExploreDACSOracle(unittest.TestCase):
         self.assertTrue(np.isnan(explore.gap_closed(0.3, 0.6, 0.5)))
 
 
+class TestJetsonBundleAndPaperPack(unittest.TestCase):
+    def test_jetson_scripts_are_strict_python36_and_hardswish_exact(self):
+        import ast
+        import torch
+        import torch.nn as nn
+        from paper import export_jetson_bundle as ejb
+
+        # Verify strict Python 3.6 syntax compatibility for every script shipped to Jetson Nano 4GB
+        ast.parse(ejb.NANO_CPU_BENCH_PY, filename="bench_cpu_postproc.py", feature_version=(3, 6))
+        ast.parse(ejb.NANO_PARSE_PY, filename="parse_nano_stageD.py", feature_version=(3, 6))
+
+        # Verify Hardswish/Hardsigmoid decomposition matches PyTorch to <1e-6 and removes native ops
+        toy = nn.Sequential(nn.Conv2d(3, 4, 3, padding=1), nn.Hardswish(), nn.Hardsigmoid()).eval()
+        toy_trt = ejb.replace_hard_activations_for_trt82(toy).eval()
+        self.assertFalse(any(isinstance(m, (nn.Hardswish, nn.Hardsigmoid)) for m in toy_trt.modules()))
+        x = torch.randn(1, 3, 16, 16)
+        with torch.no_grad():
+            diff = float((toy(x) - toy_trt(x)).abs().max().item())
+        self.assertLess(diff, 1e-6)
+
+        # Verify IADStudent static opset-13 ONNX export + ORT parity (if onnx/onnxruntime installed)
+        try:
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+        except ImportError:
+            return
+        from paper.iad_student import IADStudent
+        net = IADStudent(chs=(16, 24, 32, 48), r_max=0.85).eval()
+        with tempfile.TemporaryDirectory() as td:
+            info = ejb.export_trt82_onnx(
+                net,
+                (torch.rand(1, 6, 64, 64), torch.randn(1, 4, 8, 8)),
+                ["x_256", "noise_32"],
+                ["r_map"],
+                Path(td) / "iad_tiny.onnx",
+            )
+            self.assertLess(info["ort_max_diff"], 1e-4)
+            self.assertLessEqual(info["ir_version"], 7)
+
+    def test_paper_pack_figures_and_latex_tables_smoke(self):
+        import pandas as pd
+        from paper import make_paper_pack as mpp
+
+        # Visual overlay helpers work cleanly on 1-px skeletons
+        rgb = np.full((32, 32, 3), 120, np.uint8)
+        gt = np.zeros((32, 32), np.uint8); gt[5:25, 10] = 1
+        pr = np.zeros((32, 32), np.uint8); pr[5:25, 11] = 1
+        roi = np.ones((32, 32), np.uint8)
+        ov = mpp._tp_fp_fn_overlay(rgb, gt, pr, roi)
+        self.assertEqual(ov.shape, (32, 32, 3))
+        ct = mpp._overlay_mask_contour(rgb, gt)
+        self.assertEqual(ct.shape, (32, 32, 3))
+
+        try:
+            import matplotlib  # noqa: F401
+        except ImportError:
+            return
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            dev_dir = td / "dev"
+            conf_dir = td / "conf"
+            fig_dir = td / "figs"
+            tab_dir = td / "tabs"
+            (dev_dir / "quality").mkdir(parents=True)
+            (conf_dir / "confirm").mkdir(parents=True)
+            (conf_dir / "vm_uda" / "results" / "target_vm_core_edge").mkdir(parents=True)
+            (conf_dir / "explore" / "results" / "explore_dacs").mkdir(parents=True)
+            (conf_dir / "explore" / "results" / "explore_oracle").mkdir(parents=True)
+
+            # Minimal synthetic fixtures for Fig 1, Fig 4, Fig 5, and Tables
+            rng = np.random.default_rng(0)
+            pd.DataFrame({
+                "arm": ["ours_strong"] * 6 + ["core_edge_strong"] * 6,
+                "delta_dice": rng.normal(0.01, 0.01, 12),
+                "kid": rng.uniform(0.01, 0.05, 12),
+                "lapvar_median": rng.uniform(5.0, 20.0, 12),
+                "align_iou_median": np.linspace(0.2, 0.8, 12),
+            }).to_csv(dev_dir / "quality" / "utility_vs_quality.csv", index=False)
+
+            pd.DataFrame([
+                dict(tier="T1_generative_vs_cutpaste", vs="target_vm_cutpaste", delta_f1=0.045, ci_lo=0.034, ci_hi=0.056, p=0.0, wins="12/12", delta_guard=0.010, guard_ok=True, tested=True, confirmed=True),
+                dict(tier="T2_adaptation_vs_source", vs="source_core_edge_ccicenc", delta_f1=0.039, ci_lo=0.026, ci_hi=0.052, p=0.0, wins="12/12", delta_guard=0.044, guard_ok=True, tested=True, confirmed=True),
+                dict(tier="T3_vs_confidence_pseudo_labels", vs="target_pseudo_conf", delta_f1=0.033, ci_lo=0.007, ci_hi=0.059, p=0.0189, wins="10/12", delta_guard=0.040, guard_ok=True, tested=True, confirmed=True),
+            ]).to_csv(conf_dir / "confirm" / "primary.csv", index=False)
+
+            pd.DataFrame([
+                dict(a="target_vm_core_edge", b=b, target="pooled", model=m, metric="f1_tol2",
+                     delta=0.04, lo=0.02, hi=0.06, p=0.001, wins="12/12")
+                for b in ("target_vm_negonly", "target_unvetoed", "target_vm_cutpaste", "source_core_edge_ccicenc", "target_pseudo_conf")
+                for m in ("mobilenetv3_unet", "resnet18_unet")
+            ]).to_csv(conf_dir / "confirm" / "secondary.csv", index=False)
+
+            rl = []
+            for arm in ("source_core_edge_ccicenc", "target_vm_core_edge", "target_vm_iad"):
+                for rep in range(3):
+                    for mod in ("mobilenetv3_unet", "resnet18_unet"):
+                        for tgt in ("crkwh100", "crackls315", "stone331"):
+                            rl.append(dict(arm=arm, rep=rep, model=mod, seed=0, target=tgt,
+                                           f1_tol2=0.15, ap_tol2=0.12, ap_full=0.02, ods_f1_tol2=0.20, dice=0.10))
+            pd.DataFrame(rl).to_csv(conf_dir / "confirm" / "results_long.csv", index=False)
+
+            cdf = mpp.make_fig1_quality_vs_utility(dev_dir, fig_dir)
+            self.assertIsNotNone(cdf)
+            mpp.make_fig4_sealed_forest(conf_dir, fig_dir)
+            mpp.make_fig5_sealed_per_target_dacs(conf_dir, fig_dir)
+            eff, ninfo = mpp.make_fig6_efficiency_pareto(dev_dir, fig_dir)
+            mpp.write_latex_tables(dev_dir, conf_dir, tab_dir, cdf, eff, ninfo)
+
+            self.assertTrue((fig_dir / "fig1_quality_vs_utility.pdf").exists())
+            self.assertTrue((fig_dir / "fig4_sealed_confirmatory_forest.pdf").exists())
+            self.assertTrue((fig_dir / "fig5_sealed_per_target_and_dacs.pdf").exists())
+            self.assertTrue((tab_dir / "tab2_sealed_primary.tex").exists())
+            self.assertTrue((tab_dir / "tab3_sealed_all_arms.tex").exists())
+            self.assertIn(r"\textbf{Confirmed}", (tab_dir / "tab2_sealed_primary.tex").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
