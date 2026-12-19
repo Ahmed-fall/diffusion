@@ -720,10 +720,11 @@ def export_bundle(cfg: dict, rep: int = 0, n: int = 50, out_dir: Path | None = N
     del lite
 
     # 4. TAESD Encoder (needed by CoRe-Edge on unlabelled target patches)
-    unet, _, vae, _, scaling = e04b.build_latent_stack(str(ck["args"]["base_ckpt"]), "cpu")
-    del unet
+    from diffusers import AutoencoderTiny
+    vae = AutoencoderTiny.from_pretrained("madebyollin/taesd", torch_dtype=torch.float32).cpu().eval()
+    scaling = float(getattr(vae.config, "scaling_factor", 1.0))
     exports["taesd_encoder"] = export_trt82_onnx(
-        TAESDEncoderWrapper(vae, float(scaling)),
+        TAESDEncoderWrapper(vae, scaling),
         (torch.randn(1, 3, 256, 256),),
         ["image"],
         ["latent"],

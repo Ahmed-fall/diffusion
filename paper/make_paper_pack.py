@@ -575,7 +575,7 @@ def make_fig4_sealed_forest(conf_dir: Path, fig_dir: Path):
     ax1.set_yticklabels([labels_t.get(t, t) for t in prim["tier"]], fontsize=8)
     ax1.set_xlabel(r"Pooled Replicate-Mean Gain (R = 12, Both Backbones Averaged)")
     ax1.set_title("A. Frozen Primary Fixed-Sequence Confirmation")
-    ax1.set_xlim(-0.008, max(prim["ci_hi"].max(), prim["delta_guard"].max()) + 0.068)
+    ax1.set_xlim(-0.008, max(prim["ci_hi"].max(), prim["delta_guard"].max()) + 0.095)
     ax1.grid(True, axis="x")
     ax1.legend(loc="lower right", frameon=True, framealpha=0.9)
 
