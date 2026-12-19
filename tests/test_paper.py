@@ -778,5 +778,214 @@ class TestJetsonBundleAndPaperPack(unittest.TestCase):
             self.assertIn(r"\textbf{Confirmed}", (tab_dir / "tab2_sealed_primary.tex").read_text())
 
 
+class TestExploreV2(unittest.TestCase):
+    """Post-freeze reviewer-proofing ablations & native-scale tiled evaluation (paper/explore_v2.py)."""
+
+    def test_procedural_darkening_surface_invariance_and_label(self):
+        from paper.explore_v2 import procedural_darkening_sample
+        rng = np.random.default_rng(7)
+        bg = rng.integers(90, 180, size=(64, 64, 3), dtype=np.uint8)
+        thin = np.zeros((64, 64), dtype=np.float32)
+        thin[30:32, 16:48] = 1.0
+        hole = np.zeros((64, 64), dtype=np.float32)
+        hole[24:38, 10:54] = 1.0
+        syn, soft = procedural_darkening_sample(bg, thin, hole, rng)
+        self.assertEqual(syn.shape, bg.shape)
+        # Strict surface invariance outside hole
+        self.assertTrue(np.array_equal(syn[hole == 0], bg[hole == 0]))
+        # Darkening inside crack core
+        self.assertLess(float(syn[thin > 0.5].mean()), float(bg[thin > 0.5].mean()) - 10.0)
+        # Self-consistent soft label concentrated on the crack
+        self.assertGreater(float(soft[thin > 0.5].mean()), 60.0)
+        self.assertEqual(int(soft[hole == 0].max()), 0)
+
+    def test_poisson_blend_preserves_outside_and_blends_seamlessly(self):
+        from paper.explore_v2 import poisson_blend_crack
+        src = np.full((64, 64, 3), 200, dtype=np.uint8)
+        src[30:32, 16:48] = 40  # dark crack on bright donor pavement
+        m = np.zeros((64, 64), dtype=np.uint8)
+        m[30:32, 16:48] = 1
+        bg = np.full((64, 64, 3), 100, dtype=np.uint8)  # darker target pavement
+        out, y = poisson_blend_crack(src, m, bg, dilate_r=2)
+        self.assertEqual(out.shape, bg.shape)
+        # Outside dilated region untouched
+        self.assertTrue(np.array_equal(out[:20], bg[:20]))
+        # Crack stays darker than host pavement (no bright 200 halo pasted!)
+        self.assertLess(float(out[m > 0].mean()), 80.0)
+        self.assertEqual(int((y > 127).sum()), int(m.sum()))
+
+    def test_nnpu_loss_and_fda_blend(self):
+        import torch
+        from paper.explore_v2 import fda_amplitude_blend, pixelwise_nnpu_loss
+        lg = torch.randn(2, 1, 16, 16, requires_grad=True)
+        y = torch.zeros(2, 1, 16, 16)
+        y[:, :, 7:9, 4:12] = 1.0
+        roi = torch.ones(2, 1, 16, 16)
+        loss = pixelwise_nnpu_loss(lg, y, roi, pi_p=0.02)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertIsNotNone(lg.grad)
+        self.assertTrue(torch.isfinite(lg.grad).all())
+
+        # Also test underflowing negative-risk branch (all-negative logits)
+        lg2 = torch.full((2, 1, 16, 16), -8.0, requires_grad=True)
+        loss2 = pixelwise_nnpu_loss(lg2, y, roi, pi_p=0.05)
+        self.assertTrue(torch.isfinite(loss2))
+        loss2.backward()
+        self.assertTrue(torch.isfinite(lg2.grad).all())
+
+        # FDA spectral blend preserves shape & range
+        xs = torch.rand(2, 3, 32, 32)
+        xt = torch.rand(2, 3, 32, 32) * 0.5
+        xm = fda_amplitude_blend(xs, xt, beta=0.08)
+        self.assertEqual(xm.shape, xs.shape)
+        self.assertGreaterEqual(float(xm.min()), 0.0)
+        self.assertLessEqual(float(xm.max()), 1.0)
+
+    def test_tiled_inference_and_native_scoring(self):
+        import torch
+        from paper.explore_v2 import eval_native_tiled, predict_tiled_one
+        # Dummy 1x1 conv network on CPU that outputs high logit on dark pixels
+        net = torch.nn.Conv2d(3, 1, kernel_size=1)
+        with torch.no_grad():
+            net.weight.fill_(-2.0)
+            net.bias.fill_(0.0)
+        img = np.full((512, 512, 3), 220, dtype=np.uint8)
+        gt = np.zeros((512, 512), dtype=np.uint8)
+        img[250:253, 100:400] = 10
+        gt[251, 100:400] = 1
+        prob = predict_tiled_one(net, img, tile=256, stride=256)
+        self.assertEqual(prob.shape, (512, 512))
+        self.assertGreater(float(prob[251, 200]), float(prob[10, 10]))
+        sc = eval_native_tiled(net, [img], torch.from_numpy(gt[None]), torch.ones(1, 512, 512, dtype=torch.uint8),
+                               thr=0.5, tol=2)
+        self.assertGreater(sc["f1_tol2"], 0.90)
+        self.assertGreater(sc["ap_tol2"], 0.90)
+
+        # Verify exact_fp16_ap matches sklearn (including float32 & -0.0 inputs) and scores_native_tiled matches scores_sealed
+        from sklearn.metrics import average_precision_score
+        from paper.explore_v2 import exact_fp16_ap, scores_native_tiled
+        from paper.seg import scores_sealed
+        rng = np.random.default_rng(123)
+        y_rand = (rng.random((2, 64, 64)) > 0.92).astype(np.uint8)
+        p_rand = rng.random((2, 64, 64)).astype(np.float16)
+        p_rand[0, 0, 0] = np.float16(-0.0)
+        ap_fast = exact_fp16_ap(y_rand, p_rand)
+        ap_ref = float(average_precision_score(y_rand.ravel(), p_rand.astype(np.float32).ravel()))
+        self.assertAlmostEqual(ap_fast, ap_ref, places=5)
+        self.assertAlmostEqual(exact_fp16_ap(y_rand, p_rand.astype(np.float32)), ap_ref, places=4)
+
+        roi = torch.ones((2, 64, 64), dtype=torch.uint8)
+        roi[:, :8, :] = 0
+        sc_fast = scores_native_tiled(torch.from_numpy(p_rand), torch.from_numpy(y_rand), 0.5, roi, tol=2)
+        sc_ref = scores_sealed(torch.from_numpy(p_rand), torch.from_numpy(y_rand), 0.5, roi=roi, tol=2)
+        self.assertAlmostEqual(sc_fast["f1_tol2"], sc_ref["f1_tol2"], places=5)
+        self.assertAlmostEqual(sc_fast["ap_tol2"], sc_ref["ap_tol2"], places=5)
+        self.assertAlmostEqual(sc_fast["ap_full"], sc_ref["ap_full"], places=5)
+
+    def test_pool_workers_train_loop_and_report_smoke(self):
+        import torch
+        from unittest.mock import patch
+        from paper import explore_v2 as ev2
+
+        rng = np.random.default_rng(11)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            # 1) Pool workers (both source psrc=None and target psrc!=None)
+            raw_m = np.zeros((3, 64, 64), dtype=np.float32)
+            raw_m[:, 30:32, 16:48] = 1.0
+            m_fp = td / "masks.npy"
+            np.save(m_fp, raw_m)
+            bgs = rng.integers(80, 180, size=(3, 64, 64, 3), dtype=np.uint8)
+            psrc = np.full((3, 64, 64), 0.05, dtype=np.float32)
+            psrc[:, 10:14, 10:20] = 0.85
+
+            sp_fp = Path(ev2._build_proc_dark_pool_worker((str(m_fp), bgs, None, str(td / "src_pd.npz"), 4, 1, 0.24, 2, 4.0)))
+            tp_fp = Path(ev2._build_proc_dark_pool_worker((str(m_fp), bgs, psrc, str(td / "tgt_pd.npz"), 4, 2, 0.24, 2, 4.0)))
+            zsp, ztp = np.load(sp_fp), np.load(tp_fp)
+            self.assertEqual(zsp["imgs"].shape, (4, 64, 64, 3))
+            self.assertEqual(ztp["w_pure"].shape, (4, 64, 64))
+            self.assertEqual(int(ztp["w_pure"][:, 12, 15].max()), 0)  # suspected target crack vetoed
+
+            rx_u8 = rng.integers(80, 180, size=(3, 64, 64, 3), dtype=np.uint8)
+            ry_u8 = np.zeros((3, 64, 64), dtype=np.uint8); ry_u8[:, 28:32, 12:52] = 1
+            s_po = Path(ev2._build_poisson_pool_worker((rx_u8, ry_u8, bgs, None, str(td / "src_po.npz"), 4, 3, 0.24, 2)))
+            t_po = Path(ev2._build_poisson_pool_worker((rx_u8, ry_u8, bgs, psrc, str(td / "tgt_po.npz"), 4, 4, 0.24, 2)))
+            self.assertEqual(np.load(s_po)["y_soft"].shape, (4, 64, 64))
+            self.assertEqual(np.load(t_po)["w_pure"].shape, (4, 64, 64))
+
+            # 2) Build jobs deduplication & fast count check
+            fz = common.read_json(common.ROOT / "records" / "freeze.json")
+            jobs_fast = ev2.build_jobs(fz, list(range(5)), [0, 1, 2], [0, 1, 2, 3, 4], list(ev2.ALL_ARMS), 50)
+            self.assertEqual(len({(j["arm"], j["name"]) for j in jobs_fast}), len(jobs_fast))
+            # tiled_source_core must run once per (rep, model, seed) = 5*2*3 = 30 (not 90)
+            self.assertEqual(sum(j["arm"] == "tiled_source_core" for j in jobs_fast), 30)
+
+            # 3) End-to-end 1-epoch CPU smoke test of all 6 training kinds in train_and_eval_v2
+            rx = torch.from_numpy(rng.integers(50, 200, size=(4, 256, 256, 3), dtype=np.uint8))
+            ry = torch.zeros((4, 256, 256), dtype=torch.uint8); ry[:, 120:124, 40:200] = 1
+            roi256 = torch.ones((4, 256, 256), dtype=torch.uint8)
+            sp = (rx, (ry * 255), 255.0)
+            tp = (rx, (ry * 255), (roi256 * 255))
+            traw = (rx, roi256)
+            ev256 = {"crack500_test": (rx[:2], ry[:2]), "crkwh100": (rx[:2], ry[:2], roi256[:2])}
+            nat_ev = {"crkwh100": ([rx[0].numpy()], ry[:1], roi256[:1])}
+
+            with patch.object(ev2, "build_net", side_effect=lambda *a, **k: torch.nn.Conv2d(3, 1, 1)), \
+                 patch("torch.cuda.is_available", return_value=False):
+                for kind in ("oracle_conv", "source_only", "vm_pool", "nnpu", "dacs_ce", "fmu"):
+                    out_fp = td / f"res_{kind}.json"
+                    res = ev2.train_and_eval_v2(
+                        {}, out_fp, rx, ry, rx[:2], ry[:2], ev256, nat_ev,
+                        "mobilenetv3_unet", "ccic", 0, kind,
+                        src_pool=sp, tgt_pool=tp, tgt_raw=traw, rx_roi=roi256, val_roi=roi256[:2],
+                        epochs=1, spe=16, meta=dict(arm=f"arm_{kind}", rep=0, model="mobilenetv3_unet", seed=0),
+                    )
+                    self.assertTrue(out_fp.exists())
+                    self.assertIn("crkwh100", res["test"])
+                    self.assertIn("crkwh100", res["test_tiled"])
+                    if kind == "dacs_ce":
+                        self.assertIn("dacs_ce_q", res["extra"])
+
+            # 4) Verify _load_explore2_long & stage_report parse multi-target (target="all") & single-target JSONs
+            cfg = {"work_dir": str(td / "work")}
+            eroot = ev2.explore2_root(cfg)
+            vroot = ev2.vm_root(cfg)
+            for rep in range(2):
+                for mod in ("mobilenetv3_unet", "resnet18_unet"):
+                    for tgt in ("crkwh100", "crackls315", "stone331"):
+                        sc_c = dict(f1_tol2=0.30, ap_tol2=0.25, ap_full=0.05, ods_f1_tol2=0.35)
+                        sc_p = dict(f1_tol2=0.22, ap_tol2=0.18, ap_full=0.04, ods_f1_tol2=0.26)
+                        common.write_json(
+                            vroot / "results" / "target_vm_core_edge" / f"r{rep}_{mod}_{tgt}.json",
+                            dict(meta=dict(arm="target_vm_core_edge", rep=rep, model=mod, seed=0, target=tgt),
+                                 test={tgt: sc_c}),
+                        )
+                        common.write_json(
+                            eroot / "results" / "tiled_vm_core" / f"r{rep}_{mod}_{tgt}.json",
+                            dict(meta=dict(arm="tiled_vm_core", rep=rep, model=mod, seed=0, target=tgt),
+                                 test={tgt: sc_c}, test_tiled={tgt: sc_c}),
+                        )
+                        common.write_json(
+                            eroot / "results" / "explore_proc_dark" / f"r{rep}_{mod}_{tgt}.json",
+                            dict(meta=dict(arm="explore_proc_dark", rep=rep, model=mod, seed=0, target=tgt),
+                                 test={tgt: sc_p}, test_tiled={tgt: sc_p}),
+                        )
+                    # Multi-target source_only JSON (target="all")
+                    sc_s = {t: dict(f1_tol2=0.20, ap_tol2=0.15, ap_full=0.03, ods_f1_tol2=0.24)
+                            for t in ("crkwh100", "crackls315", "stone331")}
+                    common.write_json(
+                        eroot / "results" / "tiled_source_core" / f"r{rep}_{mod}.json",
+                        dict(meta=dict(arm="tiled_source_core", rep=rep, model=mod, seed=0, target="all"),
+                             test=sc_s, test_tiled=sc_s),
+                    )
+            df_t = ev2._load_explore2_long(eroot, ["crkwh100", "crackls315", "stone331"], tiled=True)
+            self.assertEqual(len(df_t[df_t["arm"] == "tiled_source_core"]), 2 * 2 * 3)
+            ev2.stage_report(cfg)
+            rep_txt = (eroot / "report_explore_v2.md").read_text()
+            self.assertIn("explore_proc_dark", rep_txt)
+            self.assertIn("tiled_source_core", rep_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

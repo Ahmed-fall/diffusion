@@ -325,7 +325,7 @@ def iad_postproc_once(bg_u8, r_map, hole, w_corr, p_src, tau_veto):
     vals = r[inside]
     tau = max(0.06, otsu_1d(vals)) if vals.size >= 16 else 0.06
     soft = np.clip((r - 0.25 * tau) / max(0.75 * tau, 1e-6), 0.0, 1.0) * inside
-    eff_tau = max(tau_veto, float(np.quantile(p_src, 0.90)))
+    eff_tau = max(tau_veto, float(np.percentile(p_src, 90)))
     veto = dilate_4px_numpy(p_src > eff_tau)
     active = (~veto) | (soft > 0.02)
     return syn_u8, (soft * 255.0).astype(np.uint8), (active.astype(np.uint8) * 255)
@@ -341,7 +341,7 @@ def core_edge_postproc_once(bg_u8, bg_rt, dec, hole, w_spatial, p_src, tau_veto)
     vals = r[inside]
     tau = max(0.06, otsu_1d(vals)) if vals.size >= 16 else 0.06
     soft = np.clip(r / (2.0 * tau), 0.0, 1.0) * w_spatial * inside
-    eff_tau = max(tau_veto, float(np.quantile(p_src, 0.90)))
+    eff_tau = max(tau_veto, float(np.percentile(p_src, 90)))
     veto = dilate_4px_numpy(p_src > eff_tau)
     active = (~veto) | (soft > 0.02)
     return syn_u8, (soft * 255.0).astype(np.uint8), (active.astype(np.uint8) * 255)

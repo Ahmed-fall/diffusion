@@ -126,13 +126,13 @@ def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path) -> pd.DataFrame |
         if a.startswith("sd"):
             return "SD v1.5 + LoRA"
         if any(k in a for k in ("relabel", "soft", "notex", "aligndrop", "utility", "lapvar", "adv", "lite", "bg2k")):
-            return "Phase 2 Fixes"
+            return "Diagnostic Ablations"
         return "Legacy RGB"
 
     g["family"] = g["arm"].apply(_fam)
     fam_style = {
         "Legacy RGB": (PAL["grey"], "o", 18),
-        "Phase 2 Fixes": (PAL["sky"], "s", 20),
+        "Diagnostic Ablations": (PAL["sky"], "s", 20),
         "SD v1.5 + LoRA": (PAL["orange"], "^", 24),
         "CoRe-Edge (Ours)": (PAL["blue"], "D", 26),
         "IAD (VAE-Free)": (PAL["green"], "*", 48),
@@ -198,8 +198,8 @@ def make_fig2_generated_gallery(dev_cfg: dict, fig_dir: Path):
         ("Real\n(CRACK500)", None, None),
         ("Cut-Paste\n(Real Crack)", wd / "pools/raw/control_cutpaste_500_bgc50/rep0_N50.npz", "mask"),
         ("Legacy RGB\n(+Texture)", wd / "pools/raw/ours_taesd_base_tex1_1500_bgc50/rep0_N50.npz", "mask"),
-        ("SD v1.5 + LoRA\n(1.07 GB, 2.3s)", wd / "sd/rep0_N50/raw_1500_bgc50.npz", "relabel"),
-        ("CoRe-Edge\n(Ours, 3.1ms)", wd / "pools/raw/ours_taesd_lite_base_tex0_1500_bgc50_photometric_cf_s4/rep0_N50.npz", "soft_cf"),
+        ("SD v1.5 + LoRA\n(2.03 GB, 2.3 s)", wd / "sd/rep0_N50/raw_1500_bgc50.npz", "relabel"),
+        ("CoRe-Edge\n(Ours, 1.8 ms)", wd / "pools/raw/ours_taesd_lite_base_tex0_1500_bgc50_photometric_cf_s4/rep0_N50.npz", "soft_cf"),
         ("IAD (Ours)\n(2.0 MB, 2.6ms)", wd / "pools/raw/iad_ours_iad_s4_cpl1_1500_bgc50/rep0_N50.npz", "soft_cf"),
     ]
 
@@ -365,21 +365,23 @@ def make_fig2_generated_gallery(dev_cfg: dict, fig_dir: Path):
     if dev == "cuda":
         torch.cuda.empty_cache()
 
-    fig, axes = plt.subplots(2, 5, figsize=(9.6, 3.9))
-    axes[0, 0].imshow(bg0); axes[0, 0].set_title("Native $I_{\\mathrm{bg}}$", fontsize=8.5)
-    axes[1, 0].imshow(_overlay_mask_contour(bg0, thin0, (255, 80, 80))); axes[1, 0].set_title("Input Thin Mask", fontsize=8.5)
+    fig, axes = plt.subplots(2, 5, figsize=(9.6, 4.3))
+    axes[0, 0].imshow(bg0); axes[0, 0].set_title("Native $I_{\\mathrm{bg}}$", fontsize=8.5, pad=4)
+    axes[1, 0].imshow(_overlay_mask_contour(bg0, thin0, (255, 80, 80))); axes[1, 0].set_title("Input Thin Mask", fontsize=8.5, pad=5)
     for k in range(4):
         syn_k, soft_k, _ = iad_render_and_label(bg0, r_4[k], hole0, dist0, r_max=float(ck_i.get("r_max", 0.85)),
                                                 sigma_d=4.0, coupled=True)
         axes[0, k + 1].imshow(syn_k)
-        axes[0, k + 1].set_title(f"IAD Draw $\\epsilon_{k + 1}$", fontsize=8.5)
+        axes[0, k + 1].set_title(f"IAD Draw $\\epsilon_{k + 1}$", fontsize=8.5, pad=4)
         axes[1, k + 1].imshow(r_4[k], cmap="inferno", vmin=0.0, vmax=0.75)
-        axes[1, k + 1].set_title(f"$r(x; \\epsilon_{k + 1})$", fontsize=8.5)
+        axes[1, k + 1].set_title(f"$r(x; \\epsilon_{k + 1})$", fontsize=8.5, pad=5)
     for ax in axes.ravel():
         ax.set_xticks([]); ax.set_yticks([])
+        for sp in ax.spines.values():
+            sp.set_visible(False)
     fig.suptitle("VAE-Free Single-Engine IAD (1.05M Params, 2.00 MB): Stochastic Crack Diversity on Fixed Surface & Mask",
                  fontsize=10, fontweight="bold", y=1.01)
-    fig.tight_layout(w_pad=0.25, h_pad=0.25)
+    fig.tight_layout(w_pad=0.3, h_pad=0.9)
     _save_fig(fig, fig_dir, "fig2c_iad_stochastic_diversity")
 
 
@@ -387,12 +389,10 @@ def make_fig2_generated_gallery(dev_cfg: dict, fig_dir: Path):
 def make_fig3_veto_and_contamination(dev_dir: Path, conf_dir: Path, fig_dir: Path) -> pd.DataFrame | None:
     plt = _setup_mpl()
 
-    # Part A: Visual Veto Mechanism on Real Contaminated Target Frames (CFD, CRKWH100, CrackLS315, Stone331)
+    # Part A: Visual Veto Mechanism on High-Contamination Dev & Sealed Target Frames
     vis_specs = [
         ("CFD (Dev, 100% contam.)", dev_dir / "vm_uda", "cfd"),
-        ("CRKWH100 (Sealed)", conf_dir / "vm_uda", "crkwh100"),
-        ("CrackLS315 (Sealed)", conf_dir / "vm_uda", "crackls315"),
-        ("Stone331 (Sealed)", conf_dir / "vm_uda", "stone331"),
+        ("CRKWH100 (Sealed, 65.9%)", conf_dir / "vm_uda", "crkwh100"),
     ]
     rows_vis = []
     from scipy.ndimage import binary_dilation
@@ -410,8 +410,8 @@ def make_fig3_veto_and_contamination(dev_dir: Path, conf_dir: Path, fig_dir: Pat
         yp = zp["y_pure"]
         veto_frac = (wp < 128).mean(axis=(1, 2))
         syn_frac = (yp > 100).mean(axis=(1, 2))
-        score = np.where((veto_frac > 0.03) & (veto_frac < 0.25) & (syn_frac > 0.008), veto_frac * 5 + syn_frac * 20, -1.0)
-        pi = int(np.argmax(score))
+        score = np.where((veto_frac > 0.005) & (veto_frac < 0.25) & (syn_frac > 0.008), veto_frac * 5 + syn_frac * 20, -1.0)
+        pi = int(np.argmax(score)) if float(score.max()) > 0 else int(np.argmax(syn_frac))
         # Also pick the most visibly contaminated harvested background patch
         ps_all = zb["p_src"].astype(np.float32)
         bi = int(np.argmax(np.quantile(ps_all.reshape(len(ps_all), -1), 0.99, axis=1)))
@@ -516,11 +516,20 @@ def make_fig3_veto_and_contamination(dev_dir: Path, conf_dir: Path, fig_dir: Pat
                         ecolor=color, elinewidth=1.0, capsize=3, markersize=7 if marker == "o" else 10,
                         label=sp_tag, zorder=4)
             for row in s.itertuples():
-                dx = -4 if row.contam_pct > 85 else 2.5
-                ha = "right" if row.contam_pct > 85 else "left"
-                dy = 0.014 if row.target in ("crkwh100", "deepcrack") else -0.018
+                offsets = {
+                    "stone331": (0.0, 0.045, "center"),
+                    "gaps384": (2.5, -0.045, "left"),
+                    "crackls315": (0.0, 0.045, "center"),
+                    "deepcrack": (-3.0, -0.042, "right"),
+                    "ael": (0.0, 0.088, "center"),
+                    "cracktree200": (3.5, -0.030, "left"),
+                    "crkwh100": (3.5, 0.028, "left"),
+                    "cfd": (-4.5, 0.0, "right"),
+                }
+                dx, dy, ha = offsets.get(row.target, (2.5, 0.015, "left"))
                 ax.annotate(row.target.upper(), (row.contam_pct, row.delta),
                             xytext=(row.contam_pct + dx, row.delta + dy),
+                            arrowprops=dict(arrowstyle="-", color="#999999", lw=0.6) if abs(dy) > 0.035 else None,
                             fontsize=7.2, color=color, ha=ha, fontweight="bold")
         ax.axhline(0.0, color="#666666", lw=0.8, ls=":")
         ax.set_xlabel("Harvested Target Patches Containing Real GT Cracks (%)")
@@ -574,10 +583,11 @@ def make_fig4_sealed_forest(conf_dir: Path, fig_dir: Path):
     ax1.set_yticks(y)
     ax1.set_yticklabels([labels_t.get(t, t) for t in prim["tier"]], fontsize=8)
     ax1.set_xlabel(r"Pooled Replicate-Mean Gain (R = 12, Both Backbones Averaged)")
-    ax1.set_title("A. Frozen Primary Fixed-Sequence Confirmation")
+    ax1.set_title("A. Frozen Primary Fixed-Sequence Confirmation", pad=28)
     ax1.set_xlim(-0.008, max(prim["ci_hi"].max(), prim["delta_guard"].max()) + 0.095)
+    ax1.set_ylim(-0.55, len(prim) - 0.45)
     ax1.grid(True, axis="x")
-    ax1.legend(loc="lower right", frameon=True, framealpha=0.9)
+    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, 1.09), ncol=2, frameon=False, fontsize=7.8)
 
     # Right panel: Per-backbone Pooled Mechanism Ablations & Edge Arm
     abl_specs = [
@@ -606,9 +616,10 @@ def make_fig4_sealed_forest(conf_dir: Path, fig_dir: Path):
     ax2.set_yticks(ya)
     ax2.set_yticklabels([x[2] for x in abl_specs], fontsize=7.8)
     ax2.set_xlabel(r"Pooled $\Delta$ F1@tol2 (95% Hierarchical Bootstrap CI)")
-    ax2.set_title("B. Per-Backbone Mechanism & Ablation Breakdown")
+    ax2.set_title("B. Per-Backbone Mechanism & Ablation Breakdown", pad=28)
+    ax2.set_ylim(-0.55, len(abl_specs) - 0.45)
     ax2.grid(True, axis="x")
-    ax2.legend(loc="lower right", frameon=True, framealpha=0.9)
+    ax2.legend(loc="upper center", bbox_to_anchor=(0.5, 1.09), ncol=2, frameon=False, fontsize=7.8)
 
     fig.tight_layout(w_pad=1.6)
     _save_fig(fig, fig_dir, "fig4_sealed_confirmatory_forest")
@@ -810,25 +821,33 @@ def make_fig6_efficiency_pareto(dev_dir: Path, fig_dir: Path, nano_stageD_json: 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.4, 3.8))
 
     # Panel A: Workstation Latency (log ms/img) vs N=10 MobileNetV3 CRACK500 Dice
+    dvals = [row["dice_n10"] for row in eff if not np.isnan(row["dice_n10"])]
     for row in eff:
         if np.isnan(row["dice_n10"]):
             continue
-        ms_sz = 140 if row["marker"] == "*" else 75
+        ms_sz = 150 if row["marker"] == "*" else 75
         ax1.scatter(row["gpu_ms"], row["dice_n10"], s=ms_sz, c=row["color"], marker=row["marker"],
                     edgecolors="black", linewidths=0.6, zorder=5)
-        dx = 0.55 if row["gpu_ms"] > 100 else 1.25
-        ha = "right" if row["gpu_ms"] > 100 else "left"
-        dy = 0.0012 if "IAD" in row["short"] else (-0.0022 if "CoRe" in row["short"] else 0.0010)
+        if "IAD" in row["short"]:
+            tx, ty, ha = row["gpu_ms"] * 1.55, row["dice_n10"] + 0.0002, "left"
+        elif "CoRe" in row["short"]:
+            tx, ty, ha = row["gpu_ms"] * 1.55, row["dice_n10"] - 0.0020, "left"
+        elif row["short"].startswith("SD"):
+            tx, ty, ha = row["gpu_ms"] * 0.62, row["dice_n10"] + 0.0014, "right"
+        else:
+            tx, ty, ha = row["gpu_ms"] * 1.55, row["dice_n10"] + 0.0006, "left"
         ax1.annotate(f"{row['short']}\n({row['gpu_ms']:.1f} ms, {row['fp16_mb']:.1f} MB)",
                      (row["gpu_ms"], row["dice_n10"]),
-                     xytext=(row["gpu_ms"] * dx, row["dice_n10"] + dy),
+                     xytext=(tx, ty),
                      fontsize=7.5, fontweight="bold" if "Ours" in row["short"] else "normal",
-                     color=row["color"], ha=ha)
+                     color=row["color"], ha=ha, va="center")
     ax1.set_xscale("log")
     ax1.set_xlabel("Generation Latency on Workstation GPU (ms/img, log scale)")
     ax1.set_ylabel("CRACK500 Test Dice (N = 10, MobileNetV3-UNet)")
     ax1.set_title("A. Speed–Accuracy Pareto (N = 10 Scarcity)")
-    ax1.set_xlim(1.2, 6000)
+    ax1.set_xlim(1.0, 6000)
+    if dvals:
+        ax1.set_ylim(min(dvals) - 0.0015, max(dvals) + 0.0028)
     ax1.grid(True, which="both")
 
     # Panel B: Physical Jetson Nano 4GB Latency Breakdown (MAXN FP16)
@@ -858,10 +877,10 @@ def make_fig6_efficiency_pareto(dev_dir: Path, fig_dir: Path, nano_stageD_json: 
         ax2.set_yticklabels([b[0] for b in nano_bars], fontsize=8)
         ax2.set_xlabel("Physical Jetson Nano 4GB Latency (ms/img, MAXN FP16, log)")
         ax2.set_title("B. Physical Jetson Nano 4GB (TensorRT 8.2.1)")
-        ax2.set_xlim(1.0, max(b[1] for b in nano_bars) * 3.0)
+        ax2.set_xlim(1.0, max(b[1] for b in nano_bars) * 4.5)
         ax2.grid(True, axis="x", which="both")
-        ax2.text(0.97, 0.06, "SD v1.5 (1.07 GB): OOM (>4 GB RAM)", transform=ax2.transAxes,
-                 ha="right", va="bottom", fontsize=7.5, color=PAL["vermilion"], fontweight="bold",
+        ax2.text(0.98, 0.05, "SD v1.5 (2.03 GB FP16): OOM (>4 GB)", transform=ax2.transAxes,
+                 ha="right", va="bottom", fontsize=7.3, color=PAL["vermilion"], fontweight="bold",
                  bbox=dict(boxstyle="round,pad=0.25", fc="#FFF3E0", ec=PAL["vermilion"], lw=0.7))
     else:
         # Fallback: Energy per image comparison on RTX 5000
@@ -1085,7 +1104,7 @@ def make_fig7_qualitative_predictions(conf_cfg: dict, fig_dir: Path, vis_cache: 
     torch.cuda.empty_cache()
 
     fig, axes = plt.subplots(len(strip_rows), 6, figsize=(11.2, 1.9 * len(strip_rows)))
-    col_t = ["Input Test Image", "Ground Truth\n(masks_any)", "Source-Only", "VM-CutPaste",
+    col_t = ["Input Test Image", "Ground Truth\n(Max-Pooled)", "Source-Only", "VM-CutPaste",
              "DACS ($\\tau=0.80$)", "VM-UDA (Ours)"]
     for r_idx, (lab, im, gt, roi, ps, pc, pd_, pv) in enumerate(strip_rows):
         gt_vis = _overlay_mask_contour(im, (gt > 0) & (roi > 0), color=(255, 255, 0))
@@ -1105,7 +1124,7 @@ def make_fig7_qualitative_predictions(conf_cfg: dict, fig_dir: Path, vis_cache: 
                 ax.set_title(col_t[c_idx], fontsize=8.5, pad=4)
             if c_idx == 0:
                 ax.set_ylabel(lab, fontsize=8, fontweight="bold")
-    fig.suptitle("Qualitative Sealed Test Predictions (ResNet18-UNet, rep0/s0) — Green: TP, Red: FP, Cyan: FN (2-px tol.)",
+    fig.suptitle("Qualitative Sealed Test Predictions (ResNet18-UNet) — Green: TP, Red: FP, Cyan: FN (2-px tol.)",
                  fontsize=10, fontweight="bold", y=1.01)
     fig.tight_layout(w_pad=0.25, h_pad=0.25)
     _save_fig(fig, fig_dir, "fig7_qualitative_predictions")
@@ -1149,7 +1168,7 @@ def write_latex_tables(dev_dir: Path, conf_dir: Path, tab_dir: Path,
     if p5_fp.exists():
         p5 = pd.read_csv(p5_fp)
         for comp, mod, n_lvl, lab in [
-            ("I3_iad_ccicenc_vs_sd_relabel", "mobilenetv3_unet", 10, "IAD (2.0 MB) vs. SD v1.5+LoRA (1.07 GB)"),
+            ("I3_iad_ccicenc_vs_sd_relabel", "mobilenetv3_unet", 10, "IAD (2.0 MB) vs. SD v1.5+LoRA (2.03 GB)"),
             ("I5_iad_vs_core_cfd", "mobilenetv3_unet", 25, "IAD vs. CoRe-Edge (zero-shot CFD)"),
         ]:
             h = p5[(p5.comparison == comp) & (p5.model == mod) & (p5.n == n_lvl)]

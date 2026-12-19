@@ -1,0 +1,1204 @@
+"""POST-FREEZE EXPLORATORY v2: Reviewer-Proofing Ablations & Native-Scale Tiled Evaluation.
+
+Strictly post-freeze exploratory module (never modifies records/freeze.json or frozen confirmatory
+artifacts). Runs on the exact same sealed adapt/test halves, CRACK500 replicates, seeds, backbones,
+validation sets, and scorer as `paper.confirm` and `paper.explore`, PLUS evaluates every trained model
+at native sensor resolution via sliding-window 256x256 tiled inference (2x2 on 512x512 CRKWH100 and
+CrackLS315; 4x4 on 1024x1024 Stone331; native d=2 px tolerance).
+
+Arms implemented (all 100% resumable per-job JSON):
+  1. explore_proc_dark        100% zero-parameter procedural reflectance darkening I_syn = I_bg*(1 - r_proc)
+                              on BOTH source and target (0 B neural weights anywhere) + identical veto W.
+  2. explore_poisson_cutpaste 100% non-generative gradient-domain seamless Poisson blending (Perez 2003)
+                              on BOTH source and target + identical veto mask W.
+  3. explore_nnpu             Pure pixelwise Non-Negative PU Risk (Kiryo et al., NeurIPS 2017) on the
+                              unvetoed CoRe-Edge target counterfactual pool (zero unvetoed Soft-Dice).
+  4. explore_dacs_ce          Pure unweighted Cross-Entropy DACS (Tranheden et al., WACV 2021) without
+                              Soft-Dice logit compression, testing tau_conf = 0.968 directly.
+  5. explore_fmu              Zero-generator Fourier-amplitude spectral blending + EMA uncertainty
+                              self-training (inspired by FMU-UDA, Bhattacharya et al., CACAIE 2025).
+  6. explore_core_calibrated  CoRe-Edge target pool relabeled with IAD's sharper [tau/4, tau] coupled
+                              mapping to isolate threshold calibration vs. architecture.
+  7. explore_oracle_conv      Fully converged Target-Supervised Oracle (80 epochs, ~1,000 steps, CCIC
+                              warm-start, ROI-masked val selection, evaluated at 256 px and tiled).
+  8. tiled_*                  Native-scale tiled re-evaluation of core frozen arms (tiled_source_core,
+                              tiled_vm_core, tiled_vm_iad, tiled_vm_cutpaste).
+
+Usage (workstation, after `paper.confirm run` has finished):
+    python -m paper.explore_v2 run --config configs/paper/confirm.yaml --preset fast --workers 6
+    python -m paper.explore_v2 run --config configs/paper/confirm.yaml --preset full --workers 6
+    python -m paper.explore_v2 report --config configs/paper/confirm.yaml
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from scipy.ndimage import binary_dilation, distance_transform_edt, gaussian_filter
+
+from . import evalsets, grid, heldout, stats
+from .breakthrough_probe import build_veto_supervision, masked_bce_dice_loss
+from .ccic_pretrain import MEAN, STD
+from .common import (amp_dtype, load_config, load_script, log, make_grad_scaler, manifests_dir, read_json,
+                     read_manifest_csv, read_mask_256, read_rgb_256, read_square_256, save_npz_atomic, set_seed,
+                     work_dir, write_json)
+from .confirm import load_freeze, load_long, per_run_pooled
+from .explore import (EMA_ALPHA, METRICS, ORACLE_SPLIT_SEED, check_confirm_finished, classmix_mask, confidence_weight,
+                      dacs_mix, ema_update, oracle_split, sealed_halves)
+from .generator import gen_dir
+from .pools import _otsu_1d, load_pool
+from .run import _run_parallel
+from .seg import SWEEP_THRESHOLDS, ap_from_sweep, best_threshold, build_net, score_eval, scores
+from .vm_uda_eval import SEALED_OFFSETS, vm_root
+
+ALL_ARMS = [
+    "explore_oracle_conv",
+    "explore_proc_dark",
+    "explore_poisson_cutpaste",
+    "explore_nnpu",
+    "explore_dacs_ce",
+    "explore_fmu",
+    "explore_core_calibrated",
+    "tiled_source_core",
+    "tiled_vm_core",
+    "tiled_vm_iad",
+    "tiled_vm_cutpaste",
+]
+
+
+def explore2_root(cfg: dict) -> Path:
+    p = work_dir(cfg) / "explore_v2"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def job_result_fp(root: Path, job: dict) -> Path:
+    return root / "results" / job["arm"] / f"{job['name']}.json"
+
+
+# ===================================================================== 1. Procedural Darkening (0 B Neural)
+def procedural_darkening_sample(
+    bg_u8: np.ndarray,
+    thin_mask: np.ndarray,
+    hole: np.ndarray,
+    rng: np.random.Generator,
+    r_max: float = 0.85,
+    sigma_d: float = 4.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Zero-parameter analytical multiplicative reflectance darkening on a thin stochastic walk.
+
+    Synthesizes an inhomogeneous multi-scale Gaussian darkening field r_proc(x) in [0, r_max]
+    confined strictly inside `hole`, renders I_syn = I_bg * (1 - r_proc), and produces the exact
+    same self-consistent Otsu+distance-tapered soft label Y_CF (Eq. 3) as CoRe-Edge.
+    Zero neural parameters, zero decoder bias, <2 ms pure CPU.
+    """
+    H, W = thin_mask.shape
+    m_bin = thin_mask > 0.5
+    dist = distance_transform_edt(~m_bin).astype(np.float32)
+
+    width = float(rng.uniform(0.75, 2.20))
+    depth = float(rng.uniform(0.28, 0.72))
+
+    n1 = gaussian_filter(rng.standard_normal((H, W)).astype(np.float32), sigma=float(rng.uniform(2.5, 5.0)))
+    n2 = gaussian_filter(rng.standard_normal((H, W)).astype(np.float32), sigma=float(rng.uniform(7.0, 14.0)))
+    n1 = n1 / (float(n1.std()) + 1e-6)
+    n2 = n2 / (float(n2.std()) + 1e-6)
+    mod = np.clip(1.0 + 0.28 * n1 + 0.18 * n2, 0.35, 1.45)
+
+    w_map = np.clip(width * (1.0 + 0.25 * n2), 0.55, 3.0)
+    profile = np.exp(-0.5 * (dist / w_map) ** 2).astype(np.float32)
+    r_proc = np.clip(depth * profile * mod, 0.0, r_max) * hole.astype(np.float32)
+
+    bg_f = bg_u8.astype(np.float32) / 255.0
+    syn_u8 = np.clip(bg_f * (1.0 - r_proc[:, :, None]) * 255.0, 0.0, 255.0).round().astype(np.uint8)
+
+    inside = hole > 0.5
+    vals = r_proc[inside]
+    tau = max(0.06, _otsu_1d(vals)) if vals.size >= 16 and float(vals.max()) > 0.06 else 0.06
+    taper = np.exp(-0.5 * (dist / float(sigma_d)) ** 2).astype(np.float32)
+    soft = np.clip(r_proc / (2.0 * tau), 0.0, 1.0) * taper * inside.astype(np.float32)
+    return syn_u8, np.clip(soft * 255.0, 0.0, 255.0).round().astype(np.uint8)
+
+
+def _make_hole(mask01: np.ndarray, dilate_px: int = 6, feather: float = 4.0) -> np.ndarray:
+    """Pure-CPU feathered crack corridor hole identical to scripts/11_train_inpaint_and_distill.py:make_hole."""
+    from skimage.morphology import dilation, disk
+    return gaussian_filter(dilation(mask01 > 0.5, disk(dilate_px)).astype(np.float32), feather)
+
+
+def _build_proc_dark_pool_worker(args: tuple) -> str:
+    masks_npy, bgs, psrc, out_fp, n_samples, seed, tau_veto, dilate_px, sigma_d = args
+    out_fp = Path(out_fp)
+    if out_fp.exists():
+        return str(out_fp)
+    raw_masks = np.load(masks_npy).astype(np.float32)
+    holes = [_make_hole(m, dilate_px=6, feather=4.0) for m in raw_masks]
+    rng = np.random.default_rng(seed)
+    imgs, ys, ws = [], [], []
+    n_bg, n_m = len(bgs), len(raw_masks)
+    for k in range(n_samples):
+        bi = int(rng.integers(0, n_bg))
+        mi = k % n_m
+        syn_u8, soft_u8 = procedural_darkening_sample(bgs[bi], raw_masks[mi], holes[mi], rng, sigma_d=sigma_d)
+        if psrc is not None:
+            y_p, w_p = build_veto_supervision(
+                soft_u8, holes[mi], psrc[bi], tau_veto=tau_veto, dilate_px=dilate_px,
+                tau_pos=None, max_veto_quantile=0.90,
+            )
+            ws.append(w_p)
+            ys.append(y_p)
+        else:
+            ys.append(soft_u8)
+        imgs.append(syn_u8)
+    if psrc is not None:
+        save_npz_atomic(out_fp, imgs=np.stack(imgs), y_pure=np.stack(ys), w_pure=np.stack(ws))
+    else:
+        save_npz_atomic(out_fp, imgs=np.stack(imgs), y_soft=np.stack(ys))
+    return str(out_fp)
+
+
+# ===================================================================== 2. Seamless Poisson Cut-Paste
+def poisson_blend_crack(
+    src_u8: np.ndarray,
+    src_mask: np.ndarray,
+    bg_u8: np.ndarray,
+    dilate_r: int = 1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact gradient-domain Poisson editing (Perez et al., SIGGRAPH 2003) of a source crack onto bg_u8.
+
+    Solves the exact discrete Dirichlet Poisson equation div(grad U) = div(grad S) over the dilated
+    crack domain Omega with boundary condition U|_dOmega = T|_dOmega using sparse LU (`spsolve`).
+    Guarantees zero sub-pixel bbox shift, exact boundary continuity (zero seam), and surface invariance
+    outside Omega.
+    """
+    from scipy.sparse import lil_matrix
+    from scipy.sparse.linalg import spsolve
+
+    m = src_mask > 0.5
+    if not m.any():
+        return bg_u8.copy(), np.zeros(m.shape, np.uint8)
+    m_dil = binary_dilation(m, iterations=dilate_r) if dilate_r > 0 else m.copy()
+    H, W = m.shape
+    m_dil[0, :] = m_dil[-1, :] = m_dil[:, 0] = m_dil[:, -1] = False
+    ys, xs = np.nonzero(m_dil)
+    n_pix = len(ys)
+    if n_pix == 0:
+        return bg_u8.copy(), np.zeros(m.shape, np.uint8)
+
+    idx_map = np.full((H, W), -1, dtype=np.int32)
+    idx_map[ys, xs] = np.arange(n_pix, dtype=np.int32)
+
+    S = src_u8.astype(np.float64)
+    T = bg_u8.astype(np.float64)
+    A = lil_matrix((n_pix, n_pix), dtype=np.float64)
+    b = np.zeros((n_pix, 3), dtype=np.float64)
+
+    A.setdiag(4.0)
+    b += 4.0 * S[ys, xs]
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        ny, nx = ys + dy, xs + dx
+        b -= S[ny, nx]
+        n_idx = idx_map[ny, nx]
+        in_omega = n_idx >= 0
+        rows_in = np.nonzero(in_omega)[0]
+        if rows_in.size:
+            A[rows_in, n_idx[rows_in]] = -1.0
+        rows_bd = np.nonzero(~in_omega)[0]
+        if rows_bd.size:
+            b[rows_bd] += T[ny[rows_bd], nx[rows_bd]]
+
+    U = spsolve(A.tocsc(), b)
+    if U.ndim == 1:
+        U = U[:, None]
+    out = bg_u8.copy()
+    out[ys, xs] = np.clip(U, 0.0, 255.0).round().astype(np.uint8)
+    return out, (m.astype(np.uint8) * 255)
+
+
+def _build_poisson_pool_worker(args: tuple) -> str:
+    rx_u8, ry_u8, bgs, psrc, out_fp, n_samples, seed, tau_veto, dilate_px = args
+    out_fp = Path(out_fp)
+    if out_fp.exists():
+        return str(out_fp)
+    rng = np.random.default_rng(seed)
+    valid_src = [i for i in range(len(ry_u8)) if (ry_u8[i] > 0.5).sum() >= 30]
+    imgs, ys, ws = [], [], []
+    for _ in range(n_samples):
+        si = int(valid_src[int(rng.integers(0, len(valid_src)))])
+        bi = int(rng.integers(0, len(bgs)))
+        sx, sy = rx_u8[si], ry_u8[si]
+        krot = int(rng.integers(0, 4))
+        if krot:
+            sx = np.rot90(sx, krot).copy()
+            sy = np.rot90(sy, krot).copy()
+        if rng.random() < 0.5:
+            sx = sx[:, ::-1].copy()
+            sy = sy[:, ::-1].copy()
+        syn_u8, y_u8 = poisson_blend_crack(sx, sy, bgs[bi], dilate_r=1)
+        if psrc is not None:
+            hole = binary_dilation(y_u8 > 127, iterations=4).astype(np.float32)
+            y_p, w_p = build_veto_supervision(
+                y_u8, hole, psrc[bi], tau_veto=tau_veto, dilate_px=dilate_px,
+                tau_pos=None, max_veto_quantile=0.90,
+            )
+            ys.append(y_p)
+            ws.append(w_p)
+        else:
+            ys.append(y_u8)
+        imgs.append(syn_u8)
+    if psrc is not None:
+        save_npz_atomic(out_fp, imgs=np.stack(imgs), y_pure=np.stack(ys), w_pure=np.stack(ws))
+    else:
+        save_npz_atomic(out_fp, imgs=np.stack(imgs), y_soft=np.stack(ys))
+    return str(out_fp)
+
+
+# ===================================================================== 3. Calibrated CoRe-Edge Pool ([tau/4, tau])
+def build_core_calibrated_pool(core_pool_fp: Path, out_fp: Path) -> Path:
+    """Remap CoRe-Edge's r/(2*tau) soft labels to IAD's sharper [tau/4, tau] scale on identical images & veto W."""
+    if out_fp.exists():
+        return out_fp
+    z = np.load(core_pool_fp)
+    y_old = z["y_pure"].astype(np.float32) / 255.0
+    y_new = np.clip((2.0 * y_old - 0.25) / 0.75, 0.0, 1.0)
+    y_new_u8 = np.clip(y_new * 255.0, 0.0, 255.0).round().astype(np.uint8)
+    save_npz_atomic(out_fp, imgs=z["imgs"], y_pure=y_new_u8, w_pure=z["w_pure"])
+    return out_fp
+
+
+# ===================================================================== 4. Pure Pixelwise nnPU Loss (Kiryo et al., 2017)
+def pixelwise_nnpu_loss(
+    logits: torch.Tensor,
+    y_soft: torch.Tensor,
+    roi: torch.Tensor,
+    pi_p: float = 0.015,
+    beta: float = 0.0,
+) -> torch.Tensor:
+    """Pure pixelwise Non-Negative PU Risk Estimator (Kiryo et al., NeurIPS 2017) with zero unvetoed Dice.
+
+    Pixels with y_soft > 0.25 are known positives (P); pixels with y_soft <= 0.02 inside ROI are
+    unlabeled (U) containing unknown real-crack prior pi_p. Using logistic loss l(z,+1)=softplus(-z),
+    l(z,-1)=softplus(+z):
+        R_hat_neg = R_u^- - pi_p * R_p^-
+        If R_hat_neg >= beta: minimize pi_p * R_p^+ + R_hat_neg (with class-balanced positive scale)
+        Else: take gradient step minimizing -R_hat_neg (Kiryo et al. Algorithm 1).
+    No unvetoed Soft-Dice is applied on U, preserving strict PU risk estimation without hard-negative poisoning.
+    """
+    pos_m = (y_soft > 0.25).float() * roi
+    unl_m = (y_soft <= 0.02).float() * roi
+    n_pos = pos_m.sum().clamp_min(1.0)
+    n_unl = unl_m.sum().clamp_min(1.0)
+
+    l_pos = F.softplus(-logits)
+    l_neg = F.softplus(logits)
+
+    r_p_pos = (l_pos * pos_m).sum() / n_pos
+    r_p_neg = (l_neg * pos_m).sum() / n_pos
+    r_u_neg = (l_neg * unl_m).sum() / n_unl
+
+    neg_risk = r_u_neg - pi_p * r_p_neg
+    if neg_risk.item() < beta:
+        # Kiryo et al. Algorithm 1 gradient-ascent step when empirical negative risk underflows
+        return -neg_risk
+    # Balance positive/negative scales so sparse crack positives (~1.5% prior) receive informative gradients
+    return 0.5 * r_p_pos + neg_risk
+
+
+# ===================================================================== 5. Fourier-Morphology Spectral Blending (FMU)
+def fda_amplitude_blend(src_01: torch.Tensor, tgt_01: torch.Tensor, beta: float = 0.05) -> torch.Tensor:
+    """Low-frequency FFT amplitude transfer from unlabeled target frames onto labeled source frames (0 B generator)."""
+    _, _, H, W = src_01.shape
+    f_src = torch.fft.fft2(src_01.float(), dim=(-2, -1))
+    f_tgt = torch.fft.fft2(tgt_01.float(), dim=(-2, -1))
+    amp_s, pha_s = torch.abs(f_src), torch.angle(f_src)
+    amp_t = torch.abs(f_tgt)
+
+    amp_s_s = torch.fft.fftshift(amp_s, dim=(-2, -1))
+    amp_t_s = torch.fft.fftshift(amp_t, dim=(-2, -1))
+    b = max(1, int(round(min(H, W) * beta)))
+    cy, cx = H // 2, W // 2
+    amp_s_s[:, :, cy - b:cy + b + 1, cx - b:cx + b + 1] = amp_t_s[:, :, cy - b:cy + b + 1, cx - b:cx + b + 1]
+    amp_mix = torch.fft.ifftshift(amp_s_s, dim=(-2, -1))
+
+    f_mix = amp_mix * torch.exp(1j * pha_s)
+    out = torch.fft.ifft2(f_mix, dim=(-2, -1)).real
+    return out.clamp(0.0, 1.0).to(src_01.dtype)
+
+
+# ===================================================================== 6. Fast Exact Native-Scale Tiled Evaluation
+def exact_fp16_ap(y_bin: np.ndarray, p_fp16: np.ndarray) -> float | None:
+    """Exact Average Precision for float16 probabilities in [0, 1] via 65,536-bin bit-pattern histogram.
+
+    Mathematically identical to `sklearn.metrics.average_precision_score(y_bin, p_fp16.astype(float32))`
+    because IEEE-754 float16 in [0, 1] has at most 15,361 distinct bit patterns, yet runs in <0.08 s with
+    O(1) extra memory even on 174M-pixel 1024x1024 Stone331 arrays (vs ~35 s and 1.5 GB in sklearn sort).
+    """
+    y = y_bin.astype(np.uint8, copy=False).ravel()
+    total_pos = int(y.sum())
+    if total_pos == 0:
+        return None
+    # Unsigned 16-bit bit representation of non-negative float16 is strictly order-preserving!
+    # Adding +0.0 canonicalizes -0.0 (0x8000) -> +0.0 (0x0000).
+    p_clamped = np.clip(np.asarray(p_fp16, dtype=np.float16), np.float16(0.0), np.float16(1.0)) + np.float16(0.0)
+    codes = p_clamped.ravel().view(np.uint16).astype(np.int32)
+    max_code = int(np.float16(1.0).view(np.uint16)) + 1  # 15361
+    cnt_all = np.bincount(codes, minlength=max_code).astype(np.float64)
+    cnt_pos = np.bincount(codes, weights=y, minlength=max_code).astype(np.float64)
+    # Traverse descending score order (high -> low)
+    nz = cnt_all > 0
+    ca = cnt_all[nz][::-1]
+    cp = cnt_pos[nz][::-1]
+    tp = np.cumsum(cp)
+    fp_plus_tp = np.cumsum(ca)
+    prec = tp / fp_plus_tp
+    rec = tp / float(total_pos)
+    rec_prev = np.r_[0.0, rec[:-1]]
+    return float(np.sum((rec - rec_prev) * prec))
+
+
+@torch.no_grad()
+def predict_tiled_one(net: torch.nn.Module, img_u8: np.ndarray, tile: int = 256, stride: int | None = None,
+                      bs: int = 16) -> np.ndarray:
+    """Run a 256x256 segmenter over a full native-resolution image (512x512 or 1024x1024) via tiling."""
+    H, W, _ = img_u8.shape
+    stride = stride or tile
+    dev = next(net.parameters()).device
+    mean_d, std_d = MEAN.to(dev), STD.to(dev)
+    dt = amp_dtype()
+    if H <= tile and W <= tile:
+        t_in = torch.from_numpy(img_u8[None]).to(dev)
+        xb = t_in.permute(0, 3, 1, 2).float() / 255.0
+        with torch.autocast(device_type=dev.type, dtype=dt, enabled=(dev.type == "cuda")):
+            p = torch.sigmoid(net((xb - mean_d) / std_d).float())[0, 0].half().cpu().numpy()
+        return p
+
+    ys = list(range(0, max(1, H - tile + 1), stride))
+    xs = list(range(0, max(1, W - tile + 1), stride))
+    if ys[-1] + tile < H:
+        ys.append(H - tile)
+    if xs[-1] + tile < W:
+        xs.append(W - tile)
+
+    crops, coords = [], []
+    for y in ys:
+        for x in xs:
+            crops.append(img_u8[y:y + tile, x:x + tile])
+            coords.append((y, x))
+
+    crops_t = torch.from_numpy(np.stack(crops))
+    preds = []
+    for i in range(0, len(crops_t), bs):
+        xb = crops_t[i:i + bs].to(dev).permute(0, 3, 1, 2).float() / 255.0
+        with torch.autocast(device_type=dev.type, dtype=dt, enabled=(dev.type == "cuda")):
+            preds.append(torch.sigmoid(net((xb - mean_d) / std_d).float())[:, 0].cpu().numpy())
+    preds = np.concatenate(preds, axis=0)
+
+    acc = np.zeros((H, W), dtype=np.float32)
+    cnt = np.zeros((H, W), dtype=np.float32)
+    for (y, x), pr in zip(coords, preds):
+        acc[y:y + tile, x:x + tile] += pr
+        cnt[y:y + tile, x:x + tile] += 1.0
+    return (acc / np.maximum(cnt, 1.0)).astype(np.float16)
+
+
+def load_native_test_set(cfg: dict, target: str) -> tuple[list[np.ndarray], torch.Tensor, torch.Tensor]:
+    """Load full-resolution native test images, native binary GT masks, and native ROI masks for `target`."""
+    rows, _, test_idx = sealed_halves(cfg, target)
+    imgs, masks, rois = [], [], []
+    for i in test_idx:
+        r = rows[i]
+        im_pil = Image.open(r["img"]).convert("RGB")
+        im = np.asarray(im_pil, dtype=np.uint8)
+        H, W = im.shape[:2]
+        gt = heldout._bin(Path(r["gt"])).astype(np.uint8)
+        if gt.shape != (H, W):
+            gt = (np.asarray(Image.fromarray(gt * 255).resize((W, H), Image.NEAREST)) > 127).astype(np.uint8)
+        if r.get("roi"):
+            roi_pil = Image.open(r["roi"]).convert("L")
+            if roi_pil.size != (W, H):
+                roi_pil = roi_pil.resize((W, H), Image.NEAREST)
+            roi = (np.asarray(roi_pil) > 127).astype(np.uint8)
+        else:
+            roi = np.ones((H, W), dtype=np.uint8)
+        imgs.append(im)
+        masks.append(gt)
+        rois.append(roi)
+    return imgs, torch.from_numpy(np.stack(masks)), torch.from_numpy(np.stack(rois))
+
+
+@torch.no_grad()
+def scores_native_tiled(P: torch.Tensor, Y: torch.Tensor, thr: float, roi: torch.Tensor, tol: int = 2) -> dict:
+    """Memory-safe, fast native-resolution scorer (exact tolerance F1/AP + exact FP16 AP_full).
+
+    Chunks GPU ops at batch=8 (uses <128 MB VRAM even at 1024x1024) and uses 81 logit-spaced thresholds
+    on 1024x1024 (241 on <=512x512) plus O(N) exact FP16 histogram AP_full.
+    """
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    N, H, W = P.shape
+    chunk = 8 if H >= 1024 else 16
+    k = 2 * tol + 1
+    th = (SWEEP_THRESHOLDS[::3] if H >= 1024 else SWEEP_THRESHOLDS).to(dev)
+
+    inter_s, pred_s, gt_s, union_s, roi_s = 0.0, 0.0, 0.0, 0.0, 0.0
+    tp_p_thr, hit_thr = 0.0, 0.0
+    tp_p = torch.zeros(len(th), dtype=torch.float64, device=dev)
+    n_p = torch.zeros_like(tp_p)
+    hit = torch.zeros_like(tp_p)
+
+    # Exact FP16 AP accumulators inside ROI
+    max_code = int(np.float16(1.0).view(np.uint16)) + 1
+    cnt_all = np.zeros(max_code, dtype=np.int64)
+    cnt_pos = np.zeros(max_code, dtype=np.int64)
+
+    for s in range(0, N, chunk):
+        p_cpu = P[s:s + chunk]
+        y_cpu = Y[s:s + chunk]
+        r_cpu = roi[s:s + chunk]
+
+        # Exact FP16 histogram accumulation on CPU (zero huge copies!)
+        m_np = (r_cpu.numpy() > 0).ravel()
+        if m_np.any():
+            p_m = np.clip(np.asarray(p_cpu.numpy().ravel()[m_np], dtype=np.float16),
+                          np.float16(0.0), np.float16(1.0)) + np.float16(0.0)
+            y_m = (y_cpu.numpy().ravel()[m_np] > 0).astype(np.uint8)
+            codes = p_m.view(np.uint16).astype(np.int32)
+            cnt_all += np.bincount(codes, minlength=max_code)
+            cnt_pos += np.bincount(codes, weights=y_m, minlength=max_code).astype(np.int64)
+
+        p = p_cpu.float().to(dev)
+        y = (y_cpu > 0).float().to(dev)
+        r = (r_cpu > 0).float().to(dev)
+        y = y * r
+        roi_s += float(r.sum())
+        gt_s += float(y.sum())
+
+        near_gt = F.max_pool2d(y[:, None], k, 1, tol)[:, 0]
+        pred = (p >= thr).float() * r
+        inter_s += float((pred * y).sum())
+        pred_s += float(pred.sum())
+        union_s += float(((pred + y) > 0).float().sum())
+        tp_p_thr += float((pred * near_gt).sum())
+        hit_thr += float((y * F.max_pool2d(pred[:, None], k, 1, tol)[:, 0]).sum())
+
+        for i, t in enumerate(th):
+            pr_t = (p >= t).float() * r
+            n_p[i] += pr_t.sum()
+            tp_p[i] += (pr_t * near_gt).sum()
+            hit[i] += (y * F.max_pool2d(pr_t[:, None], k, 1, tol)[:, 0]).sum()
+
+    prec_thr = tp_p_thr / max(pred_s, 1.0)
+    rec_thr = hit_thr / max(gt_s, 1.0)
+    pr_arr = torch.where(n_p > 0, tp_p / n_p.clamp_min(1.0), torch.ones_like(n_p)).cpu().numpy()
+    rc_arr = (hit / max(gt_s, 1.0)).cpu().numpy()
+
+    total_pos = int(cnt_pos.sum())
+    ap_full = None
+    if total_pos > 0:
+        nz = cnt_all > 0
+        ca = cnt_all[nz][::-1].astype(np.float64)
+        cp = cnt_pos[nz][::-1].astype(np.float64)
+        tp_c = np.cumsum(cp)
+        ap_full = float(np.sum((tp_c / total_pos - np.r_[0.0, (tp_c / total_pos)[:-1]]) * (tp_c / np.cumsum(ca))))
+
+    return dict(
+        dice=float(2.0 * inter_s / max(pred_s + gt_s, 1.0)),
+        iou=float(inter_s / max(union_s, 1.0)),
+        thr=float(thr),
+        roi_frac=float(roi_s / max(N * H * W, 1)),
+        **{
+            f"f1_tol{tol}": float(2.0 * prec_thr * rec_thr / max(prec_thr + rec_thr, 1e-9)),
+            f"ap_tol{tol}": ap_from_sweep(pr_arr, rc_arr),
+            f"ods_f1_tol{tol}": float(np.max(2.0 * pr_arr * rc_arr / np.maximum(pr_arr + rc_arr, 1e-9))),
+        },
+        ap_full=ap_full,
+        native_res=f"{H}x{W}",
+    )
+
+
+@torch.no_grad()
+def _predict_256(net: torch.nn.Module, X_u8: torch.Tensor, bs: int = 64) -> torch.Tensor:
+    """Device-aware batched 256x256 inference (matches seg.predict on CUDA and works on CPU for tests)."""
+    net.eval()
+    dev = next(net.parameters()).device
+    mean_d, std_d = MEAN.to(dev), STD.to(dev)
+    dt = amp_dtype()
+    probs = []
+    for i in range(0, len(X_u8), bs):
+        xb = X_u8[i:i + bs].to(dev).permute(0, 3, 1, 2).float() / 255.0
+        with torch.autocast(device_type=dev.type, dtype=dt, enabled=(dev.type == "cuda")):
+            probs.append(torch.sigmoid(net((xb - mean_d) / std_d).float()).half().cpu())
+    return torch.cat(probs)[:, 0]
+
+
+@torch.no_grad()
+def eval_native_tiled(net: torch.nn.Module, native_imgs: list[np.ndarray], native_y: torch.Tensor,
+                      native_roi: torch.Tensor, thr: float, tol: int = 2) -> dict:
+    """Evaluate `net` via native-scale 256x256 tiling and score at full native resolution (true d=tol px)."""
+    net.eval()
+    probs = np.stack([predict_tiled_one(net, im, tile=256, stride=256) for im in native_imgs])
+    return scores_native_tiled(torch.from_numpy(probs), native_y, thr, native_roi, tol=tol)
+
+
+# ===================================================================== 7. Unified Trainer
+def train_and_eval_v2(
+    cfg: dict,
+    out_json: Path,
+    rx: torch.Tensor,
+    ry: torch.Tensor,
+    vx: torch.Tensor,
+    vy: torch.Tensor,
+    eval_256: dict,
+    native_evals: dict,
+    model: str,
+    encoder: str,
+    seed: int,
+    kind: str,
+    src_pool=None,
+    tgt_pool=None,
+    tgt_raw=None,
+    rx_roi: torch.Tensor | None = None,
+    val_roi: torch.Tensor | None = None,
+    epochs: int = 25,
+    spe: int = 200,
+    pi_p: float = 0.015,
+    meta: dict | None = None,
+) -> dict:
+    """Unified trainer for all explore_v2 arms; evaluates BOTH 256px AND native-scale tiled test sets."""
+    if out_json.exists():
+        return read_json(out_json)
+    m28 = load_script("28_seg_shootout.py", "s28_seg_v2")
+    set_seed(seed)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    net = build_net(model, encoder, cfg).to(dev)
+    teacher = copy.deepcopy(net).eval() if kind in ("dacs_ce", "fmu") else None
+    if teacher is not None:
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+
+    opt = torch.optim.AdamW(net.parameters(), lr=3e-4, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
+    mean_d, std_d = MEAN.to(dev), STD.to(dev)
+    dt = amp_dtype()
+    scaler = make_grad_scaler(dt)
+    eval_every = 5 if epochs >= 40 else max(1, epochs // 5)
+    best_vd, best_thr, best_st, it = -1.0, 0.5, None, 0
+    extra_log: dict = {}
+    q_log = []
+    t0 = time.perf_counter()
+
+    for ep in range(1, epochs + 1):
+        net.train()
+        for _ in range(0, spe, 16):
+            b = 16
+            if kind == "oracle_conv":
+                ri = torch.randint(0, len(rx), (b,))
+                xb = rx[ri].float().to(dev).permute(0, 3, 1, 2) / 255.0
+                yb = ry[ri].float().to(dev)[:, None].clamp(0, 1)
+                wb = rx_roi[ri].float().to(dev)[:, None].clamp(0, 1) if rx_roi is not None else torch.ones_like(yb)
+                xb, yw = m28.augment_batch(xb, torch.cat([yb, wb], 1), strong=True)
+                with torch.autocast(device_type=dev, dtype=dt, enabled=(dev == "cuda")):
+                    lg = net((xb - mean_d) / std_d).float()
+                loss = masked_bce_dice_loss(lg, yw[:, 0:1].clamp(0, 1), yw[:, 1:2].clamp(0, 1))
+
+            elif kind == "source_only":
+                sx, sy, sscale = src_pool
+                n_s = b // 2
+                ri = torch.randint(0, len(rx), (b - n_s,))
+                si = torch.randint(0, len(sx), (n_s,))
+                xb = torch.cat([rx[ri].float(), sx[si].float()]).to(dev).permute(0, 3, 1, 2) / 255.0
+                yb = torch.cat([ry[ri].float(), sy[si].float() / sscale]).to(dev)[:, None].clamp(0, 1)
+                xb, yb = m28.augment_batch(xb, yb, strong=True)
+                with torch.autocast(device_type=dev, dtype=dt, enabled=(dev == "cuda")):
+                    lg = net((xb - mean_d) / std_d).float()
+                loss = masked_bce_dice_loss(lg, yb.clamp(0, 1), torch.ones_like(yb))
+
+            elif kind == "vm_pool":
+                sx, sy, sscale = src_pool
+                tx, ty, tw = tgt_pool
+                nr, ns, nt = 8, 4, 4
+                ri = torch.randint(0, len(rx), (nr,))
+                si = torch.randint(0, len(sx), (ns,))
+                ti = torch.randint(0, len(tx), (nt,))
+                xb = torch.cat([rx[ri].float(), sx[si].float(), tx[ti].float()]).to(dev).permute(0, 3, 1, 2) / 255.0
+                yb = torch.cat([ry[ri].float(), sy[si].float() / sscale, ty[ti].float() / 255.0]).to(dev)[:, None].clamp(0, 1)
+                wb = torch.cat([torch.ones(nr + ns, tw.shape[1], tw.shape[2]), tw[ti].float() / 255.0]).to(dev)[:, None].clamp(0, 1)
+                xb, yw = m28.augment_batch(xb, torch.cat([yb, wb], 1), strong=True)
+                with torch.autocast(device_type=dev, dtype=dt, enabled=(dev == "cuda")):
+                    lg = net((xb - mean_d) / std_d).float()
+                loss = masked_bce_dice_loss(lg, yw[:, 0:1].clamp(0, 1), yw[:, 1:2].clamp(0, 1))
+
+            elif kind == "nnpu":
+                sx, sy, sscale = src_pool
+                tx, ty, troi = tgt_pool
+                nr, ns, nt = 8, 4, 4
+                ri = torch.randint(0, len(rx), (nr,))
+                si = torch.randint(0, len(sx), (ns,))
+                ti = torch.randint(0, len(tx), (nt,))
+                xs = torch.cat([rx[ri].float(), sx[si].float()]).to(dev).permute(0, 3, 1, 2) / 255.0
+                ys = torch.cat([ry[ri].float(), sy[si].float() / sscale]).to(dev)[:, None].clamp(0, 1)
+                xt = tx[ti].float().to(dev).permute(0, 3, 1, 2) / 255.0
+                yt = (ty[ti].float() / 255.0).to(dev)[:, None].clamp(0, 1)
+                rt = (troi[ti].float() / 255.0).to(dev)[:, None].clamp(0, 1)
+                xs, ys = m28.augment_batch(xs, ys, strong=True)
+                xt, yr = m28.augment_batch(xt, torch.cat([yt, rt], 1), strong=True)
+                with torch.autocast(device_type=dev, dtype=dt, enabled=(dev == "cuda")):
+                    lg_s = net((xs - mean_d) / std_d).float()
+                    lg_t = net((xt - mean_d) / std_d).float()
+                loss_s = masked_bce_dice_loss(lg_s, ys.clamp(0, 1), torch.ones_like(ys))
+                loss_t = pixelwise_nnpu_loss(lg_t, yr[:, 0:1].clamp(0, 1), yr[:, 1:2].clamp(0, 1), pi_p=pi_p)
+                loss = loss_s + 0.5 * loss_t
+
+            elif kind == "dacs_ce":
+                sx, sy, sscale = src_pool
+                tgt_x, tgt_roi = tgt_raw
+                n_syn = int(round(b / 3.0))
+                ri = torch.randint(0, len(rx), (b - n_syn,))
+                si = torch.randint(0, len(sx), (n_syn,))
+                xs = torch.cat([rx[ri].float(), sx[si].float()]).to(dev).permute(0, 3, 1, 2) / 255.0
+                ys = torch.cat([ry[ri].float(), sy[si].float() / sscale]).to(dev)[:, None].clamp(0, 1)
+                ti = torch.randint(0, len(tgt_x), (b,))
+                xt = tgt_x[ti].float().to(dev).permute(0, 3, 1, 2) / 255.0
+                rt = tgt_roi[ti].float().to(dev)[:, None]
+                with torch.no_grad(), torch.autocast(device_type=dev, dtype=dt, enabled=(dev == "cuda")):
+                    pt = torch.sigmoid(teacher((xt - mean_d) / std_d).float())
+                yt_hat = (pt >= 0.5).float() * rt
+                q = confidence_weight(pt, rt, tau=0.968)
+                q_log.append(float(q.mean()))
+                xm, ym, wm = dacs_mix(xs, ys, xt, yt_hat, rt, q, classmix_mask(ys, "fg"))
+                xs_a, ys_a = m28.augment_batch(xs, ys, strong=True)
+                xm_a, yw = m28.augment_batch(xm, torch.cat([ym, wm], 1), strong=True)
+                with torch.autocast(device_type=dev, dtype=dt, enabled=(dev == "cuda")):
+                    lg = net((torch.cat([xs_a, xm_a]) - mean_d) / std_d).float()
+                loss_s = F.binary_cross_entropy_with_logits(lg[:b], ys_a.clamp(0, 1))
+                loss_m = (F.binary_cross_entropy_with_logits(
+                    lg[b:], yw[:, 0:1].clamp(0, 1), reduction="none"
+                ) * yw[:, 1:2].clamp(0, 1)).mean()
+                loss = loss_s + loss_m
+
+            elif kind == "fmu":
+                tgt_x, tgt_roi = tgt_raw
+                ri = torch.randint(0, len(rx), (b,))
+                ti = torch.randint(0, len(tgt_x), (b,))
+                xs = rx[ri].float().to(dev).permute(0, 3, 1, 2) / 255.0
+                ys = ry[ri].float().to(dev)[:, None].clamp(0, 1)
+                xt = tgt_x[ti].float().to(dev).permute(0, 3, 1, 2) / 255.0
+                rt = tgt_roi[ti].float().to(dev)[:, None]
+                xs_fda = fda_amplitude_blend(xs[:b // 2], xt[:b // 2], beta=0.05)
+                xs_mix = torch.cat([xs_fda, xs[b // 2:]], dim=0)
+                with torch.no_grad(), torch.autocast(device_type=dev, dtype=dt, enabled=(dev == "cuda")):
+                    pt = torch.sigmoid(teacher((xt - mean_d) / std_d).float())
+                ent = -(pt.clamp(1e-5, 1 - 1e-5) * torch.log(pt.clamp(1e-5, 1 - 1e-5))
+                        + (1 - pt).clamp(1e-5, 1 - 1e-5) * torch.log((1 - pt).clamp(1e-5, 1 - 1e-5))) / np.log(2.0)
+                w_unc = (ent < 0.45).float() * rt
+                yt_hat = (pt >= 0.5).float() * rt
+                xs_a, ys_a = m28.augment_batch(xs_mix, ys, strong=True)
+                xt_a, yw = m28.augment_batch(xt, torch.cat([yt_hat, w_unc], 1), strong=True)
+                with torch.autocast(device_type=dev, dtype=dt, enabled=(dev == "cuda")):
+                    lg = net((torch.cat([xs_a, xt_a]) - mean_d) / std_d).float()
+                loss_s = masked_bce_dice_loss(lg[:b], ys_a.clamp(0, 1), torch.ones_like(ys_a))
+                loss_t = masked_bce_dice_loss(lg[b:], yw[:, 0:1].clamp(0, 1), yw[:, 1:2].clamp(0, 1))
+                loss = loss_s + 0.5 * loss_t
+            else:
+                raise ValueError(f"Unknown kind: {kind}")
+
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+            scaler.step(opt)
+            scaler.update()
+            if teacher is not None:
+                ema_update(teacher, net, it, alpha=EMA_ALPHA)
+            it += 1
+        sched.step()
+        if ep % eval_every == 0 or ep == epochs:
+            P = _predict_256(net, vx)
+            if val_roi is not None:
+                Pm = P * (val_roi > 0).half()
+                Ym = vy * (val_roi > 0).to(vy.dtype)
+            else:
+                Pm, Ym = P, vy
+            thr = best_threshold(Pm, Ym)
+            vd = scores(Pm, Ym, thr, ap=False, tol=0)["dice"]
+            if vd > best_vd:
+                best_vd, best_thr = vd, thr
+                best_st = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+
+    net.load_state_dict(best_st)
+    if q_log:
+        k5 = max(1, len(q_log) // 5)
+        extra_log["dacs_ce_q"] = dict(
+            tau=0.968, mean_q=float(np.mean(q_log)),
+            q_early=float(np.mean(q_log[:k5])), q_late=float(np.mean(q_log[-k5:])),
+        )
+    res = dict(
+        meta=meta or {}, val_dice=best_vd, thr=best_thr, seconds=round(time.perf_counter() - t0, 1),
+        extra=extra_log, test={}, test_tiled={},
+    )
+    for name, ev in eval_256.items():
+        res["test"][name] = score_eval(_predict_256(net, ev[0]), ev, best_thr)
+    for tname, (n_imgs, n_y, n_roi) in native_evals.items():
+        res["test_tiled"][tname] = eval_native_tiled(net, n_imgs, n_y, n_roi, best_thr, tol=2)
+    write_json(out_json, res)
+    del net, teacher, best_st
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return res
+
+
+# ===================================================================== 8. Prepare, Run, Report
+def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: list[str], workers: int = 6):
+    """Build deterministic post-freeze source & target pools in parallel across CPU cores."""
+    root, vroot = explore2_root(cfg), vm_root(cfg)
+    pdir = root / "pools"
+    pdir.mkdir(parents=True, exist_ok=True)
+    need_proc = "explore_proc_dark" in arms
+    need_pois = "explore_poisson_cutpaste" in arms
+    need_cal = "explore_core_calibrated" in arms
+    if not (need_proc or need_pois or need_cal):
+        return
+
+    proc_tasks, pois_tasks = [], []
+    for rep in reps:
+        gdir = gen_dir(cfg, "ours", rep, n)
+        rdir = pdir / f"rep{rep}_N{n}"
+        rdir.mkdir(parents=True, exist_ok=True)
+
+        # Pure non-neural source pools (0 B neural synthesis anywhere for proc_dark & poisson_cutpaste!)
+        if need_proc or need_pois:
+            bg_df = read_manifest_csv(gdir / "bg.csv")
+            src_bgs = np.stack([read_square_256(p) for p in bg_df["filepath"]])
+        if need_proc and not (rdir / "source_proc_dark.npz").exists():
+            proc_tasks.append((
+                str(gdir / "masks.npy"), src_bgs, None, str(rdir / "source_proc_dark.npz"),
+                500, 7050 + 100 * rep + n, 0.24, 4, 4.0,
+            ))
+        rx_np = ry_np = None
+        if need_pois:
+            tr_df = read_manifest_csv(manifests_dir(cfg) / f"rep{rep}" / f"train_N{n}.csv")
+            rx_np = np.stack([read_rgb_256(p) for p in tr_df["filepath"]])
+            ry_np = np.stack([read_mask_256(p) for p in tr_df["mask_filepath"]])
+            if not (rdir / "source_poisson.npz").exists():
+                pois_tasks.append((
+                    rx_np, ry_np, src_bgs, None, str(rdir / "source_poisson.npz"),
+                    500, 7150 + 100 * rep + n, 0.24, 4,
+                ))
+
+        for tgt in targets:
+            zb = np.load(vroot / "veto_bgs" / f"rep{rep}" / f"veto_v2_bgs_{tgt}.npz")
+            vmeta = read_json(vroot / "veto_bgs" / f"rep{rep}" / f"veto_v2_bgs_{tgt}.json")
+            bgs, psrc = zb["imgs"], zb["p_src"].astype(np.float32)
+            tv, dp = float(vmeta["tau_veto"]), int(vmeta["dilate_px"])
+            if need_proc and not (rdir / f"{tgt}_proc_dark.npz").exists():
+                proc_tasks.append((
+                    str(gdir / "masks.npy"), bgs, psrc, str(rdir / f"{tgt}_proc_dark.npz"),
+                    500, 7100 + 100 * rep + n, tv, dp, 4.0,
+                ))
+            if need_pois and not (rdir / f"{tgt}_poisson_cutpaste.npz").exists():
+                pois_tasks.append((
+                    rx_np, ry_np, bgs, psrc, str(rdir / f"{tgt}_poisson_cutpaste.npz"),
+                    500, 7200 + 100 * rep + n, tv, dp,
+                ))
+            if need_cal:
+                src_fp = vroot / "pools" / f"rep{rep}_N{n}" / f"{tgt}_vm_core_edge.npz"
+                build_core_calibrated_pool(src_fp, rdir / f"{tgt}_core_calibrated.npz")
+
+    if proc_tasks or pois_tasks:
+        log(f"[explore_v2] preparing {len(proc_tasks)} procedural + {len(pois_tasks)} Poisson pools on {workers} CPUs...")
+        t0 = time.time()
+        with ProcessPoolExecutor(max_workers=max(1, int(workers))) as ex:
+            futs = [ex.submit(_build_proc_dark_pool_worker, a) for a in proc_tasks]
+            futs += [ex.submit(_build_poisson_pool_worker, a) for a in pois_tasks]
+            for fu in futs:
+                fu.result()
+        log(f"[explore_v2] prepared pools in {time.time() - t0:.1f}s")
+
+
+def build_jobs(fz: dict, reps: list[int], seeds: list[int], oracle_seeds: list[int], arms: list[str], n: int) -> list[dict]:
+    models = fz["grid"]["models"]
+    targets = fz["targets"]
+    jobs = []
+    for arm in arms:
+        if arm == "explore_oracle_conv":
+            for tgt in targets:
+                for model in models:
+                    for seed in oracle_seeds:
+                        jobs.append(dict(
+                            arm=arm, kind="oracle_conv", rep=-1, n=0, model=model, seed=int(seed),
+                            encoder="ccic", target=tgt, epochs=80,
+                            name=f"oracle_conv_{model}_s{seed}_{tgt}",
+                        ))
+            continue
+        if arm == "tiled_source_core":
+            # Source-only is target-independent: train ONCE per (rep, model, seed) and evaluate all 3 targets!
+            for rep in reps:
+                for model in models:
+                    for seed in seeds:
+                        jobs.append(dict(
+                            arm=arm, kind="source_only", rep=int(rep), n=int(n), model=model, seed=int(seed),
+                            encoder="ccic", target="all", targets=list(targets), src_pool="core_edge", epochs=25,
+                            name=f"rep{rep}_N{n}_{model}_s{seed}",
+                        ))
+            continue
+        for rep in reps:
+            for model in models:
+                for seed in seeds:
+                    for tgt in targets:
+                        if arm == "explore_proc_dark":
+                            k, sp = "vm_pool", "proc_dark_src"
+                        elif arm == "explore_poisson_cutpaste":
+                            k, sp = "vm_pool", "poisson_src"
+                        elif arm == "explore_core_calibrated":
+                            k, sp = "vm_pool", "core_edge"
+                        elif arm == "explore_nnpu":
+                            k, sp = "nnpu", "core_edge"
+                        elif arm == "explore_dacs_ce":
+                            k, sp = "dacs_ce", "core_edge"
+                        elif arm == "explore_fmu":
+                            k, sp = "fmu", None
+                        elif arm == "tiled_vm_core":
+                            k, sp = "vm_pool", "core_edge"
+                        elif arm == "tiled_vm_iad":
+                            k, sp = "vm_pool", "iad_cpl"
+                        elif arm == "tiled_vm_cutpaste":
+                            k, sp = "vm_pool", "core_edge"
+                        else:
+                            raise ValueError(f"Unknown arm: {arm}")
+                        jobs.append(dict(
+                            arm=arm, kind=k, rep=int(rep), n=int(n), model=model, seed=int(seed),
+                            encoder="ccic", target=tgt, src_pool=sp, epochs=25,
+                            name=f"rep{rep}_N{n}_{model}_s{seed}_{tgt}",
+                        ))
+    return jobs
+
+
+def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
+    root, vroot = explore2_root(cfg), vm_root(cfg)
+    jobs = [json.loads(l) for l in open(jobs_fp) if l.strip()]
+    mine = [j for i, j in enumerate(jobs) if i % n_workers == worker]
+    todo = [j for j in mine if not job_result_fp(root, j).exists()]
+    log(f"[explore_v2-w{worker}/{n_workers}] {len(todo)} to run ({len(mine) - len(todo)} cached)")
+    if not todo:
+        return
+    c5_x, c5_y = evalsets.load(cfg, "crack500_test")
+    c5_eval = (torch.from_numpy(c5_x), torch.from_numpy(c5_y))
+    cache: dict = {}
+
+    def tgt_eval_256(t):
+        if ("ev256", t) not in cache:
+            z = np.load(vroot / "evalsets" / f"{t}_test.npz")
+            cache[("ev256", t)] = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["masks"]), torch.from_numpy(z["roi"]))
+        return cache[("ev256", t)]
+
+    def tgt_eval_native(t):
+        if ("evnat", t) not in cache:
+            cache[("evnat", t)] = load_native_test_set(cfg, t)
+        return cache[("evnat", t)]
+
+    def src_rep(rep, n, pool_name):
+        key = ("src", rep, n, pool_name)
+        if key not in cache:
+            df = read_manifest_csv(manifests_dir(cfg) / f"rep{rep}" / f"train_N{n}.csv")
+            vx, vy = evalsets.load(cfg, f"val_rep{rep}")
+            rx = torch.from_numpy(np.stack([read_rgb_256(p) for p in df["filepath"]]))
+            ry = torch.from_numpy(np.stack([read_mask_256(p) for p in df["mask_filepath"]]))
+            sp = None
+            if pool_name == "proc_dark_src":
+                z = np.load(root / "pools" / f"rep{rep}_N{n}" / "source_proc_dark.npz")
+                sp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_soft"]), 255.0)
+            elif pool_name == "poisson_src":
+                z = np.load(root / "pools" / f"rep{rep}_N{n}" / "source_poisson.npz")
+                sp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_soft"]), 255.0)
+            elif pool_name is not None:
+                sx, sy, sc = load_pool(grid.pool_spec_path(cfg, pool_name, rep, n))
+                sp = (torch.from_numpy(sx), torch.from_numpy(sy), sc)
+            cache[key] = (rx, ry, torch.from_numpy(vx), torch.from_numpy(vy), sp)
+        return cache[key]
+
+    for j in sorted(todo, key=lambda x: (x["arm"], x["rep"], x["target"])):
+        out_fp, t, arm = job_result_fp(root, j), j["target"], j["arm"]
+        if j["kind"] == "oracle_conv":
+            evals = {"crack500_test": c5_eval, t: tgt_eval_256(t)}
+            nat_ev = {t: tgt_eval_native(t)}
+            if ("or", t) not in cache:
+                rows, adapt_idx, _ = sealed_halves(cfg, t)
+                imgs, masks, rois = heldout.load_sealed(cfg, t)
+                tr, va = oracle_split(rows, adapt_idx, ORACLE_SPLIT_SEED + SEALED_OFFSETS[t])
+                cache[("or", t)] = tuple(torch.from_numpy(np.ascontiguousarray(a)) for a in
+                                         (imgs[tr], masks[tr], rois[tr], imgs[va], masks[va], rois[va]))
+            ox, oy, oroi, ovx, ovy, oroi_v = cache[("or", t)]
+            train_and_eval_v2(cfg, out_fp, ox, oy, ovx, ovy, evals, nat_ev, j["model"], j["encoder"],
+                              j["seed"], "oracle_conv", rx_roi=oroi, val_roi=oroi_v, epochs=int(j["epochs"]), meta=j)
+            continue
+
+        rep, n = j["rep"], j["n"]
+        rx, ry, vx, vy, sp = src_rep(rep, n, j.get("src_pool"))
+
+        if j["kind"] == "source_only":
+            tgts = j["targets"]
+            evals = {"crack500_test": c5_eval, **{tk: tgt_eval_256(tk) for tk in tgts}}
+            nat_ev = {tk: tgt_eval_native(tk) for tk in tgts}
+            train_and_eval_v2(cfg, out_fp, rx, ry, vx, vy, evals, nat_ev, j["model"], j["encoder"],
+                              j["seed"], "source_only", src_pool=sp, epochs=int(j["epochs"]), meta=j)
+            continue
+
+        evals = {"crack500_test": c5_eval, t: tgt_eval_256(t)}
+        nat_ev = {t: tgt_eval_native(t)}
+        tp, traw, pi_p = None, None, 0.015
+
+        if arm == "explore_proc_dark":
+            z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_proc_dark.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+        elif arm == "explore_poisson_cutpaste":
+            z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_poisson_cutpaste.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+        elif arm == "explore_core_calibrated":
+            z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_core_calibrated.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+        elif arm == "tiled_vm_core":
+            z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_vm_core_edge.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+        elif arm == "tiled_vm_iad":
+            z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_vm_iad.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+        elif arm == "tiled_vm_cutpaste":
+            z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_vm_cutpaste.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+        elif arm == "explore_nnpu":
+            # Unvetoed CoRe-Edge target pool is stored in {t}_vm_core_edge.npz with all-active weights (255),
+            # matching paper/vm_uda_eval.py:438-441; nnPU replaces the veto mask with PU risk estimation.
+            z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_vm_core_edge.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]),
+                  torch.from_numpy(np.full_like(z["w_pure"], 255)))
+            zb = np.load(vroot / "veto_bgs" / f"rep{rep}" / f"veto_v2_bgs_{t}.npz")
+            pi_p = float(np.clip(zb["p_src"].astype(np.float32).mean() * 0.15, 0.005, 0.05))
+        elif arm in ("explore_dacs_ce", "explore_fmu"):
+            z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_pseudo.npz")
+            traw = (torch.from_numpy(z["imgs"]), torch.from_numpy((z["w_pure"] > 127).astype(np.uint8)))
+
+        train_and_eval_v2(cfg, out_fp, rx, ry, vx, vy, evals, nat_ev, j["model"], j["encoder"],
+                          j["seed"], j["kind"], src_pool=sp, tgt_pool=tp, tgt_raw=traw,
+                          epochs=int(j["epochs"]), pi_p=pi_p, meta=j)
+
+
+def stage_run(cfg: dict, preset: str, workers: int, reps_arg: str | None = None,
+              seeds_arg: str | None = None, arms_arg: str | None = None):
+    fz = check_confirm_finished(cfg)
+    root = explore2_root(cfg)
+    n = int(fz["grid"]["n"])
+    n_reps_all = int(fz["grid"]["replicates"])
+    all_seeds = [int(s) for s in fz["grid"]["seeds"]]
+
+    reps = [int(x) for x in reps_arg.split(",")] if reps_arg else list(range(5 if preset == "fast" else n_reps_all))
+    seeds = [int(x) for x in seeds_arg.split(",")] if seeds_arg else (all_seeds[:3] if preset == "fast" else all_seeds)
+    arms = [x.strip() for x in arms_arg.split(",")] if arms_arg else list(ALL_ARMS)
+
+    stage_prepare(cfg, reps, n, fz["targets"], arms, workers=workers)
+    jobs = build_jobs(fz, reps, seeds, all_seeds, arms, n)
+    jobs_fp = root / "jobs.jsonl"
+    with open(jobs_fp, "w") as f:
+        for j in jobs:
+            f.write(json.dumps(j) + "\n")
+    todo = [j for j in jobs if not job_result_fp(root, j).exists()]
+    k = max(1, min(int(workers), len(todo) or 1))
+    log(f"[explore_v2] preset={preset} reps={reps} seeds={seeds} arms={len(arms)} | "
+        f"{len(jobs)} total jobs, {len(todo)} to run on {k} workers")
+    t0 = time.time()
+    if todo:
+        cmds = [[sys.executable, "-m", "paper.explore_v2", "worker", "--config", cfg["_path"], "--jobs", str(jobs_fp),
+                 "--worker", str(i), "--n_workers", str(k)] for i in range(k)]
+        _run_parallel(cmds, k, root / "logs", progress=lambda: sum(job_result_fp(root, j).exists() for j in jobs),
+                      total=len(jobs), cfg_env={"PAPER_EVAL_BATCH": cfg["seg"].get("eval_batch", 64)})
+    write_json(root / "run_finished.json", dict(finished=time.ctime(), preset=preset, reps=reps, seeds=seeds,
+                                                minutes=round((time.time() - t0) / 60, 1)))
+    stage_report(cfg)
+
+
+def _load_explore2_long(root: Path, targets: list[str], tiled: bool = False) -> pd.DataFrame:
+    rows = []
+    key = "test_tiled" if tiled else "test"
+    rdir = root / "results"
+    if not rdir.exists():
+        return pd.DataFrame()
+    tset = set(targets)
+    for fp in sorted(rdir.rglob("*.json")):
+        d = read_json(fp)
+        m = d.get("meta", {})
+        block = d.get(key, {})
+        for t, sc in block.items():
+            if t not in tset or not isinstance(sc, dict):
+                continue
+            row = dict(arm=m["arm"], rep=int(m.get("rep", -1)), model=m["model"], seed=int(m["seed"]), target=t)
+            for mk in METRICS:
+                if mk in sc and sc[mk] is not None:
+                    row[mk] = float(sc[mk])
+            if not tiled and "crack500_test" in d.get("test", {}):
+                row["crack500_dice"] = float(d["test"]["crack500_test"]["dice"])
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _paired_summary(df: pd.DataFrame, a: str, b: str, target: str, model: str, metric: str,
+                    targets: list[str] | None = None) -> dict | None:
+    if target == "pooled":
+        sub = per_run_pooled(df, targets or sorted(df["target"].unique()), metric).dropna(subset=[metric])
+    else:
+        sub = df[df["target"] == target]
+    if model != "both":
+        sub = sub[sub["model"] == model]
+    da = sub[sub["arm"] == a][["rep", "model", "seed", metric]]
+    db = sub[sub["arm"] == b][["rep", "model", "seed", metric]]
+    m = da.merge(db, on=["rep", "model", "seed"], suffixes=("_a", "_b"))
+    if m.empty:
+        return None
+    m["delta"] = m[f"{metric}_a"] - m[f"{metric}_b"]
+    by_rep = {r: g["delta"].to_numpy() for r, g in m.groupby("rep")}
+    rep_means = np.array([v.mean() for v in by_rep.values()])
+    if len(rep_means) < 2:
+        return None
+    boot = stats.hier_bootstrap(by_rep, B=5000, seed=0)
+    return dict(
+        A=a, B=b, target=target, model=model, metric=metric, n_reps=len(rep_means),
+        delta=float(rep_means.mean()), lo=float(np.percentile(boot, 2.5)), hi=float(np.percentile(boot, 97.5)),
+        p=stats.ttest_1samp(rep_means), wins=f"{int((rep_means > 0).sum())}/{len(rep_means)}",
+    )
+
+
+def stage_report(cfg: dict):
+    fz = load_freeze()
+    targets = fz["targets"]
+    root = explore2_root(cfg)
+
+    df_conf = load_long(vm_root(cfg) / "results", targets, METRICS)
+    df_256 = _load_explore2_long(root, targets, tiled=False)
+    df_til = _load_explore2_long(root, targets, tiled=True)
+    df_all256 = pd.concat([df_conf, df_256], ignore_index=True)
+
+    lines = [
+        "# POST-FREEZE EXPLORATORY v2: Reviewer-Proofing Ablations & Native-Scale Tiled Evaluation",
+        "",
+        "Strictly post-freeze; same sealed adapt/test halves, replicates, seeds, backbones, and scorer.",
+        "",
+        "## 1. Standard 256 px Summary Means (Per-Target)",
+        "",
+        "| arm | model | target | F1@tol2 | AP@tol2 | AP_full | ODS-F1 | n_runs |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    if not df_256.empty:
+        for (arm, mod, tgt), g in df_256.groupby(["arm", "model", "target"]):
+            apf = g["ap_full"].mean() if "ap_full" in g else float("nan")
+            lines.append(
+                f"| {arm} | {mod} | {tgt} | {g['f1_tol2'].mean():.4f} | {g['ap_tol2'].mean():.4f} | "
+                f"{apf:.4f} | {g['ods_f1_tol2'].mean():.4f} | {len(g)} |"
+            )
+
+    lines += [
+        "",
+        "## 2. Standard 256 px Paired Comparisons vs. Frozen `target_vm_core_edge` (Pooled)",
+        "",
+        "| A | B | model | metric | R | delta | 95% CI | p | wins (reps) |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    cmp_rows = []
+    for b_arm in ["explore_proc_dark", "explore_poisson_cutpaste", "explore_nnpu",
+                  "explore_dacs_ce", "explore_fmu", "explore_core_calibrated"]:
+        if df_all256.empty or b_arm not in set(df_all256["arm"]):
+            continue
+        for mod in ["both", "mobilenetv3_unet", "resnet18_unet"]:
+            for met in ["f1_tol2", "ap_tol2", "ods_f1_tol2"]:
+                r = _paired_summary(df_all256, "target_vm_core_edge", b_arm, "pooled", mod, met, targets=targets)
+                if r:
+                    cmp_rows.append(r)
+                    lines.append(
+                        f"| {r['A']} | {r['B']} | {r['model']} | {r['metric']} | {r['n_reps']} | "
+                        f"{r['delta']:+.4f} | [{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |"
+                    )
+
+    lines += [
+        "",
+        "## 3. Native-Scale Sliding-Window Tiled Evaluation (512x512 CRKWH100/CrackLS315; 1024x1024 Stone331; native d=2 px)",
+        "",
+        "| arm | model | target | Tiled F1@tol2 | Tiled AP@tol2 | Tiled AP_full | Tiled ODS-F1 | n_runs |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    if not df_til.empty:
+        for (arm, mod, tgt), g in df_til.groupby(["arm", "model", "target"]):
+            apf = g["ap_full"].mean() if "ap_full" in g else float("nan")
+            lines.append(
+                f"| {arm} | {mod} | {tgt} | {g['f1_tol2'].mean():.4f} | {g['ap_tol2'].mean():.4f} | "
+                f"{apf:.4f} | {g['ods_f1_tol2'].mean():.4f} | {len(g)} |"
+            )
+
+    lines += [
+        "",
+        "## 4. Native-Scale Tiled Paired Comparisons (`tiled_vm_core` vs. Controls, Pooled)",
+        "",
+        "| A | B | model | metric | R | delta | 95% CI | p | wins (reps) |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    if not df_til.empty and "tiled_vm_core" in set(df_til["arm"]):
+        for b_arm in ["tiled_source_core", "tiled_vm_cutpaste", "tiled_vm_iad",
+                      "explore_proc_dark", "explore_poisson_cutpaste", "explore_nnpu",
+                      "explore_dacs_ce", "explore_fmu", "explore_core_calibrated"]:
+            if b_arm not in set(df_til["arm"]):
+                continue
+            for mod in ["both", "mobilenetv3_unet", "resnet18_unet"]:
+                for met in ["f1_tol2", "ap_tol2", "ods_f1_tol2"]:
+                    r = _paired_summary(df_til, "tiled_vm_core", b_arm, "pooled", mod, met, targets=targets)
+                    if r:
+                        lines.append(
+                            f"| {r['A']} | {r['B']} | {r['model']} | {r['metric']} | {r['n_reps']} | "
+                            f"{r['delta']:+.4f} | [{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |"
+                        )
+
+    rep_fp = root / "report_explore_v2.md"
+    rep_fp.write_text("\n".join(lines) + "\n")
+    if cmp_rows:
+        pd.DataFrame(cmp_rows).to_csv(root / "comparisons_256.csv", index=False)
+    if not df_til.empty:
+        df_til.to_csv(root / "results_tiled.csv", index=False)
+    log(f"[explore_v2] wrote {rep_fp}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    pr = sub.add_parser("run")
+    pr.add_argument("--config", required=True)
+    pr.add_argument("--preset", choices=["fast", "full"], default="fast")
+    pr.add_argument("--workers", type=int, default=6)
+    pr.add_argument("--reps", default=None, help="Comma-separated rep indices (default: 0..4 fast, 0..11 full)")
+    pr.add_argument("--seeds", default=None, help="Comma-separated seeds (default: 0,1,2 fast, all 5 full)")
+    pr.add_argument("--arms", default=None, help="Comma-separated arm names")
+
+    pw = sub.add_parser("worker")
+    pw.add_argument("--config", required=True)
+    pw.add_argument("--jobs", required=True)
+    pw.add_argument("--worker", type=int, required=True)
+    pw.add_argument("--n_workers", type=int, required=True)
+
+    pp = sub.add_parser("report")
+    pp.add_argument("--config", required=True)
+
+    args = ap.parse_args()
+    cfg = load_config(args.config)
+    if args.cmd == "run":
+        stage_run(cfg, args.preset, args.workers, args.reps, args.seeds, args.arms)
+    elif args.cmd == "worker":
+        run_worker(cfg, Path(args.jobs), args.worker, args.n_workers)
+    elif args.cmd == "report":
+        stage_report(cfg)
+
+
+if __name__ == "__main__":
+    main()
