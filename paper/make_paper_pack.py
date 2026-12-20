@@ -132,14 +132,19 @@ def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path, rep_dir: Path | N
     g_raw["family"] = g_raw["arm"].apply(_fam)
     # Deduplicate strictly by unique pool (pool_def, rep, n), averaging delta_dice across backbones/arms
     # so each unique generative pool contributes exactly 1 independent observation (eliminates pseudoreplication).
-    g = g_raw.groupby(["pool_def", "rep", "n"], as_index=False).agg(
-        delta_dice=("delta_dice", "mean"),
-        kid=("kid", "first"),
-        crack_kid=("crack_kid", "first"),
-        lapvar_median=("lapvar_median", "first"),
-        align_iou_median=("align_iou_median", "first"),
-        family=("family", "first"),
-    )
+    if all(c in g_raw.columns for c in ("pool_def", "rep", "n")):
+        agg_spec = dict(
+            delta_dice=("delta_dice", "mean"),
+            kid=("kid", "first"),
+            lapvar_median=("lapvar_median", "first"),
+            align_iou_median=("align_iou_median", "first"),
+            family=("family", "first"),
+        )
+        if "crack_kid" in g_raw.columns:
+            agg_spec["crack_kid"] = ("crack_kid", "first")
+        g = g_raw.groupby(["pool_def", "rep", "n"], as_index=False).agg(**agg_spec)
+    else:
+        g = g_raw.copy()
     fam_style = {
         "Legacy RGB": (PAL["grey"], "o", 22),
         "Diagnostic Ablations": (PAL["sky"], "s", 24),
@@ -180,21 +185,23 @@ def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path, rep_dir: Path | N
                 bbox=dict(boxstyle="round,pad=0.3", fc=box_c, ec="#BBBBBB", lw=0.7))
 
     # Also log crack_kid on deduplicated generative pools and per-backbone deduplicated stats
-    for col in ("crack_kid",):
-        sub = g[[col, "delta_dice"]].dropna()
+    if "crack_kid" in g.columns:
+        sub = g[["crack_kid", "delta_dice"]].dropna()
         if len(sub) >= 4:
-            r = sps.spearmanr(sub[col], sub["delta_dice"])
-            corr_rows.append(dict(metric=col, scope="dedup_gen_pools", rho=float(r.statistic), p=float(r.pvalue), n=len(sub)))
-    for mod, gm in g_raw.groupby("model"):
-        gm_d = gm.groupby(["pool_def", "rep", "n"], as_index=False).agg(
-            delta_dice=("delta_dice", "mean"), kid=("kid", "first"), crack_kid=("crack_kid", "first"),
-            lapvar_median=("lapvar_median", "first"), align_iou_median=("align_iou_median", "first"),
-        )
-        for col in ("kid", "crack_kid", "lapvar_median", "align_iou_median"):
-            sub = gm_d[[col, "delta_dice"]].dropna()
-            if len(sub) >= 4:
-                r = sps.spearmanr(sub[col], sub["delta_dice"])
-                corr_rows.append(dict(metric=col, scope=f"dedup_{mod}", rho=float(r.statistic), p=float(r.pvalue), n=len(sub)))
+            r = sps.spearmanr(sub["crack_kid"], sub["delta_dice"])
+            corr_rows.append(dict(metric="crack_kid", scope="dedup_gen_pools", rho=float(r.statistic), p=float(r.pvalue), n=len(sub)))
+    if "model" in g_raw.columns and all(c in g_raw.columns for c in ("pool_def", "rep", "n")):
+        for mod, gm in g_raw.groupby("model"):
+            agg_m = dict(delta_dice=("delta_dice", "mean"), kid=("kid", "first"),
+                         lapvar_median=("lapvar_median", "first"), align_iou_median=("align_iou_median", "first"))
+            if "crack_kid" in gm.columns:
+                agg_m["crack_kid"] = ("crack_kid", "first")
+            gm_d = gm.groupby(["pool_def", "rep", "n"], as_index=False).agg(**agg_m)
+            for col in [c for c in ("kid", "crack_kid", "lapvar_median", "align_iou_median") if c in gm_d.columns]:
+                sub = gm_d[[col, "delta_dice"]].dropna()
+                if len(sub) >= 4:
+                    r = sps.spearmanr(sub[col], sub["delta_dice"])
+                    corr_rows.append(dict(metric=col, scope=f"dedup_{mod}", rho=float(r.statistic), p=float(r.pvalue), n=len(sub)))
 
     cdf = pd.DataFrame(corr_rows)
     if rep_dir is not None:

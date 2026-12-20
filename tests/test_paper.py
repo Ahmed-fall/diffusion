@@ -733,12 +733,21 @@ class TestJetsonBundleAndPaperPack(unittest.TestCase):
 
             # Minimal synthetic fixtures for Fig 1, Fig 4, Fig 5, and Tables
             rng = np.random.default_rng(0)
+            # 6 unique pools x 2 backbones = 12 rows -> verify deduplication collapses to n=6 pools
+            kid6 = rng.uniform(0.01, 0.05, 6)
+            lv6 = rng.uniform(5.0, 20.0, 6)
+            ai6 = np.linspace(0.2, 0.8, 6)
             pd.DataFrame({
-                "arm": ["ours_strong"] * 6 + ["core_edge_strong"] * 6,
+                "arm": (["ours_strong"] * 3 + ["core_edge_strong"] * 3) * 2,
+                "pool_def": (["ours"] * 3 + ["core_edge"] * 3) * 2,
+                "rep": [0, 1, 2, 0, 1, 2] * 2,
+                "n": [50] * 12,
+                "model": ["mobilenetv3_unet"] * 6 + ["resnet18_unet"] * 6,
                 "delta_dice": rng.normal(0.01, 0.01, 12),
-                "kid": rng.uniform(0.01, 0.05, 12),
-                "lapvar_median": rng.uniform(5.0, 20.0, 12),
-                "align_iou_median": np.linspace(0.2, 0.8, 12),
+                "kid": np.concatenate([kid6, kid6]),
+                "crack_kid": np.concatenate([kid6, kid6]),
+                "lapvar_median": np.concatenate([lv6, lv6]),
+                "align_iou_median": np.concatenate([ai6, ai6]),
             }).to_csv(dev_dir / "quality" / "utility_vs_quality.csv", index=False)
 
             pd.DataFrame([
@@ -765,6 +774,7 @@ class TestJetsonBundleAndPaperPack(unittest.TestCase):
 
             cdf = mpp.make_fig1_quality_vs_utility(dev_dir, fig_dir)
             self.assertIsNotNone(cdf)
+            self.assertEqual(int(cdf.iloc[0]["n"]), 6)
             mpp.make_fig4_sealed_forest(conf_dir, fig_dir)
             mpp.make_fig5_sealed_per_target_dacs(conf_dir, fig_dir)
             eff, ninfo = mpp.make_fig6_efficiency_pareto(dev_dir, fig_dir)
