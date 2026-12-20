@@ -1,0 +1,74 @@
+{
+  "fp16_vs_fp32_parity": {
+    "mobilenetv3_unet": {
+      "n_samples": 20,
+      "raw_mae": 0.0001666771780350018,
+      "raw_p99": 0.0005547404289245605,
+      "raw_max": 0.0016513466835021973,
+      "seconds": 114.2,
+      "prob_mae": 4.0431361287569536e-05,
+      "prob_p99": 0.00013411245663455808,
+      "prob_max": 0.0003980508548825923,
+      "fp16_vs_fp32_mask_dice": 1.0,
+      "n_pos_px_fp32": 16,
+      "pixel_disagreement_rate": 0.0
+    },
+    "resnet18_unet": {
+      "n_samples": 20,
+      "raw_mae": 8.957538392166953e-05,
+      "raw_p99": 0.0003574788570404053,
+      "raw_max": 0.000887453556060791,
+      "seconds": 44.2,
+      "prob_mae": 2.226646417930247e-05,
+      "prob_p99": 8.887878956437505e-05,
+      "prob_max": 0.00022095942974242888,
+      "fp16_vs_fp32_mask_dice": 1.0,
+      "n_pos_px_fp32": 1310720,
+      "pixel_disagreement_rate": 0.0
+    },
+    "iad_student": {
+      "n_samples": 20,
+      "raw_mae": 3.26611500091656e-05,
+      "raw_p99": 0.00044885706156492546,
+      "raw_max": 0.0015771538019180298,
+      "seconds": 121.6
+    },
+    "taesd_lite_ccic": {
+      "n_samples": 20,
+      "raw_mae": 0.0009068788804479293,
+      "raw_p99": 0.0034816773235797904,
+      "raw_max": 0.011422604322433472,
+      "seconds": 21.2
+    },
+    "tinyunet_student": {
+      "n_samples": 20,
+      "raw_mae": 0.0022129374872179143,
+      "raw_p99": 0.00784813404083251,
+      "raw_max": 0.01679891347885132,
+      "seconds": 23.0
+    }
+  },
+  "concurrent_multi_engine": {
+    "baseline_mem": {
+      "sys_used_mb": 2403.8,
+      "sys_total_mb": 3964.0,
+      "proc_rss_mb": 1741.3
+    },
+    "concurrent_mobv3_plus_iad": {
+      "mem": {
+        "sys_used_mb": 2458.8,
+        "sys_total_mb": 3964.0,
+        "proc_rss_mb": 1741.4
+      },
+      "combined_step_ms": 88.78
+    },
+    "concurrent_mobv3_plus_core_edge": {
+      "mem": {
+        "sys_used_mb": 2505.3,
+        "sys_total_mb": 3964.0,
+        "proc_rss_mb": 1741.4
+      },
+      "unamortized_all4_ms": 116.91
+    }
+  }
+}

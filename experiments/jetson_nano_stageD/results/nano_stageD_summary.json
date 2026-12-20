@@ -1,0 +1,308 @@
+{
+  "idle": {
+    "MAXN": {
+      "n_samples": 96,
+      "ram_peak_mb": 996,
+      "ram_med_mb": 995.5,
+      "gr3d_mean_pct": 0.0,
+      "gpu_max_c": 46.5,
+      "power_in_mw": 1966.1666666666667,
+      "power_gpu_mw": 142.0,
+      "power_cpu_mw": 288.2708333333333
+    },
+    "5W": {
+      "n_samples": 46,
+      "ram_peak_mb": 992,
+      "ram_med_mb": 992.0,
+      "gr3d_mean_pct": 0.0,
+      "gpu_max_c": 37.0,
+      "power_in_mw": 1678.8695652173913,
+      "power_gpu_mw": 48.91304347826087,
+      "power_cpu_mw": 84.56521739130434
+    }
+  },
+  "components": {
+    "MAXN": {
+      "iad_student": {
+        "qps": 13.781,
+        "mean_ms": 72.5629,
+        "med_ms": 72.5596,
+        "p95_ms": 72.877,
+        "gpu_med_ms": 72.3623,
+        "n_samples": 144,
+        "ram_peak_mb": 1971,
+        "ram_med_mb": 1970.0,
+        "gr3d_mean_pct": 71.23611111111111,
+        "gpu_max_c": 49.0,
+        "power_in_mw": 5744.006944444444,
+        "power_gpu_mw": 2949.9444444444443,
+        "power_cpu_mw": 699.8194444444445,
+        "energy_mj": 416.783
+      },
+      "tinyunet_student": {
+        "qps": 164.154,
+        "mean_ms": 6.09125,
+        "med_ms": 6.06641,
+        "p95_ms": 6.31543,
+        "gpu_med_ms": 6.04395,
+        "n_samples": 146,
+        "ram_peak_mb": 1732,
+        "ram_med_mb": 1730.0,
+        "gr3d_mean_pct": 65.57534246575342,
+        "gpu_max_c": 49.0,
+        "power_in_mw": 5748.08904109589,
+        "power_gpu_mw": 2334.6164383561645,
+        "power_cpu_mw": 1593.972602739726,
+        "energy_mj": 34.87
+      },
+      "taesd_lite_ccic": {
+        "qps": 43.0902,
+        "mean_ms": 23.2065,
+        "med_ms": 23.2031,
+        "p95_ms": 23.2756,
+        "gpu_med_ms": 23.1069,
+        "n_samples": 139,
+        "ram_peak_mb": 1655,
+        "ram_med_mb": 1653.0,
+        "gr3d_mean_pct": 83.05035971223022,
+        "gpu_max_c": 49.0,
+        "power_in_mw": 5529.258992805755,
+        "power_gpu_mw": 3078.7625899280574,
+        "power_cpu_mw": 549.6115107913669,
+        "energy_mj": 128.296
+      },
+      "taesd_encoder": {
+        "qps": 15.4296,
+        "mean_ms": 64.8097,
+        "med_ms": 64.7754,
+        "p95_ms": 65.0078,
+        "gpu_med_ms": 64.6885,
+        "n_samples": 75,
+        "ram_peak_mb": 1661,
+        "ram_med_mb": 1655.0,
+        "gr3d_mean_pct": 78.53333333333333,
+        "gpu_max_c": 38.5,
+        "power_in_mw": 6247.386666666666,
+        "power_gpu_mw": 3698.0266666666666,
+        "power_cpu_mw": 538.1333333333333,
+        "energy_mj": 404.677
+      },
+      "mobilenetv3_unet": {
+        "qps": 79.2983,
+        "mean_ms": 12.61,
+        "med_ms": 12.6123,
+        "p95_ms": 12.6479,
+        "gpu_med_ms": 12.4951,
+        "n_samples": 71,
+        "ram_peak_mb": 1903,
+        "ram_med_mb": 1903.0,
+        "gr3d_mean_pct": 73.32394366197182,
+        "gpu_max_c": 39.0,
+        "power_in_mw": 5544.985915492958,
+        "power_gpu_mw": 2623.478873239437,
+        "power_cpu_mw": 1064.1408450704225,
+        "energy_mj": 69.935
+      },
+      "resnet18_unet": {
+        "qps": 38.87,
+        "mean_ms": 25.7262,
+        "med_ms": 25.7324,
+        "p95_ms": 25.8672,
+        "gpu_med_ms": 25.616,
+        "n_samples": 73,
+        "ram_peak_mb": 1720,
+        "ram_med_mb": 1653.0,
+        "gr3d_mean_pct": 80.42465753424658,
+        "gpu_max_c": 40.5,
+        "power_in_mw": 6350.657534246576,
+        "power_gpu_mw": 3665.4246575342468,
+        "power_cpu_mw": 589.6986301369863,
+        "energy_mj": 163.418
+      }
+    },
+    "5W": {
+      "iad_student": {
+        "qps": 9.79735,
+        "mean_ms": 102.068,
+        "med_ms": 102.188,
+        "p95_ms": 102.592,
+        "gpu_med_ms": 101.95,
+        "n_samples": 80,
+        "ram_peak_mb": 1970,
+        "ram_med_mb": 1970.0,
+        "gr3d_mean_pct": 65.125,
+        "gpu_max_c": 38.5,
+        "power_in_mw": 3442.5125,
+        "power_gpu_mw": 1174.8125,
+        "power_cpu_mw": 374.8875,
+        "energy_mj": 351.783
+      },
+      "tinyunet_student": {
+        "qps": 80.8583,
+        "mean_ms": 12.3252,
+        "med_ms": 14.7764,
+        "p95_ms": 15.5957,
+        "gpu_med_ms": 14.5215,
+        "n_samples": 84,
+        "ram_peak_mb": 1728,
+        "ram_med_mb": 1728.0,
+        "gr3d_mean_pct": 44.23809523809524,
+        "gpu_max_c": 38.0,
+        "power_in_mw": 3000.2738095238096,
+        "power_gpu_mw": 697.7857142857143,
+        "power_cpu_mw": 637.3928571428571,
+        "energy_mj": 44.333
+      },
+      "taesd_lite_ccic": {
+        "qps": 29.9075,
+        "mean_ms": 33.4355,
+        "med_ms": 33.4304,
+        "p95_ms": 33.4893,
+        "gpu_med_ms": 33.3179,
+        "n_samples": 84,
+        "ram_peak_mb": 1653,
+        "ram_med_mb": 1651.0,
+        "gr3d_mean_pct": 72.07142857142857,
+        "gpu_max_c": 38.0,
+        "power_in_mw": 3309.9880952380954,
+        "power_gpu_mw": 1229.654761904762,
+        "power_cpu_mw": 308.9761904761905,
+        "energy_mj": 110.654
+      },
+      "taesd_encoder": {
+        "qps": 10.9397,
+        "mean_ms": 91.4091,
+        "med_ms": 91.3394,
+        "p95_ms": 91.9678,
+        "gpu_med_ms": 91.2275,
+        "n_samples": 75,
+        "ram_peak_mb": 1650,
+        "ram_med_mb": 1650.0,
+        "gr3d_mean_pct": 76.22666666666667,
+        "gpu_max_c": 38.5,
+        "power_in_mw": 3903.173333333333,
+        "power_gpu_mw": 1733.36,
+        "power_cpu_mw": 260.61333333333334,
+        "energy_mj": 356.514
+      },
+      "mobilenetv3_unet": {
+        "qps": 55.8629,
+        "mean_ms": 17.9002,
+        "med_ms": 17.8633,
+        "p95_ms": 17.9224,
+        "gpu_med_ms": 17.7197,
+        "n_samples": 82,
+        "ram_peak_mb": 1899,
+        "ram_med_mb": 1898.0,
+        "gr3d_mean_pct": 65.21951219512195,
+        "gpu_max_c": 38.5,
+        "power_in_mw": 3293.170731707317,
+        "power_gpu_mw": 1005.939024390244,
+        "power_cpu_mw": 536.4756097560976,
+        "energy_mj": 58.827
+      },
+      "resnet18_unet": {
+        "qps": 27.487,
+        "mean_ms": 36.38,
+        "med_ms": 36.4033,
+        "p95_ms": 36.4858,
+        "gpu_med_ms": 36.2598,
+        "n_samples": 75,
+        "ram_peak_mb": 1704,
+        "ram_med_mb": 1651.0,
+        "gr3d_mean_pct": 78.53333333333333,
+        "gpu_max_c": 39.0,
+        "power_in_mw": 3975.133333333333,
+        "power_gpu_mw": 1698.4266666666667,
+        "power_cpu_mw": 308.4266666666667,
+        "energy_mj": 144.708
+      }
+    }
+  },
+  "pipelines": {
+    "MAXN": [
+      {
+        "name": "CoRe-Edge (TinyUNet + TAESD-Lite)",
+        "gpu_ms": 43.35,
+        "cpu_post_ms": 17.819,
+        "fps_gpu": 23.07,
+        "power_w": 5.73,
+        "energy_j": 0.2484,
+        "ram_peak_mb": 1732
+      },
+      {
+        "name": "IAD (Single-Engine, 0 B VAE)",
+        "gpu_ms": 72.56,
+        "cpu_post_ms": 15.372,
+        "fps_gpu": 13.78,
+        "power_w": 5.74,
+        "energy_j": 0.4168,
+        "ram_peak_mb": 1971
+      },
+      {
+        "name": "MobileNetV3-UNet (Segmenter)",
+        "gpu_ms": 12.61,
+        "cpu_post_ms": 0.0,
+        "fps_gpu": 79.29,
+        "power_w": 5.54,
+        "energy_j": 0.0699,
+        "ram_peak_mb": 1903
+      },
+      {
+        "name": "ResNet18-UNet (Segmenter)",
+        "gpu_ms": 25.73,
+        "cpu_post_ms": 0.0,
+        "fps_gpu": 38.86,
+        "power_w": 6.35,
+        "energy_j": 0.1634,
+        "ram_peak_mb": 1720
+      }
+    ],
+    "5W": [
+      {
+        "name": "CoRe-Edge (TinyUNet + TAESD-Lite)",
+        "gpu_ms": 68.17,
+        "cpu_post_ms": 17.819,
+        "fps_gpu": 14.67,
+        "power_w": 3.37,
+        "energy_j": 0.2297,
+        "ram_peak_mb": 1728
+      },
+      {
+        "name": "IAD (Single-Engine, 0 B VAE)",
+        "gpu_ms": 102.19,
+        "cpu_post_ms": 15.372,
+        "fps_gpu": 9.79,
+        "power_w": 3.44,
+        "energy_j": 0.3518,
+        "ram_peak_mb": 1970
+      },
+      {
+        "name": "MobileNetV3-UNet (Segmenter)",
+        "gpu_ms": 17.86,
+        "cpu_post_ms": 0.0,
+        "fps_gpu": 55.98,
+        "power_w": 3.29,
+        "energy_j": 0.0588,
+        "ram_peak_mb": 1899
+      },
+      {
+        "name": "ResNet18-UNet (Segmenter)",
+        "gpu_ms": 36.4,
+        "cpu_post_ms": 0.0,
+        "fps_gpu": 27.47,
+        "power_w": 3.98,
+        "energy_j": 0.1447,
+        "ram_peak_mb": 1704
+      }
+    ]
+  },
+  "cpu_postproc": {
+    "n_samples": 20,
+    "repeats": 5,
+    "iad_postproc_med_ms": 15.372,
+    "iad_postproc_p95_ms": 16.423,
+    "core_edge_postproc_med_ms": 17.819,
+    "core_edge_postproc_p95_ms": 18.976
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "n_samples": 20,
+  "repeats": 5,
+  "iad_postproc_med_ms": 23.191,
+  "iad_postproc_p95_ms": 24.585,
+  "core_edge_postproc_med_ms": 26.806,
+  "core_edge_postproc_p95_ms": 28.553
+}
