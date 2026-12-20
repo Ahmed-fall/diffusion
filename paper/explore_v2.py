@@ -64,6 +64,7 @@ from .vm_uda_eval import SEALED_OFFSETS, vm_root
 ALL_ARMS = [
     "explore_oracle_conv",
     "explore_proc_dark",
+    "explore_proc_dark_unvetoed",
     "explore_poisson_cutpaste",
     "explore_nnpu",
     "explore_dacs_ce",
@@ -762,7 +763,7 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: 
     root, vroot = explore2_root(cfg), vm_root(cfg)
     pdir = root / "pools"
     pdir.mkdir(parents=True, exist_ok=True)
-    need_proc = "explore_proc_dark" in arms
+    need_proc = ("explore_proc_dark" in arms) or ("explore_proc_dark_unvetoed" in arms)
     need_pois = "explore_poisson_cutpaste" in arms
     need_cal = "explore_core_calibrated" in arms
     if not (need_proc or need_pois or need_cal):
@@ -854,7 +855,7 @@ def build_jobs(fz: dict, reps: list[int], seeds: list[int], oracle_seeds: list[i
             for model in models:
                 for seed in seeds:
                     for tgt in targets:
-                        if arm == "explore_proc_dark":
+                        if arm in ("explore_proc_dark", "explore_proc_dark_unvetoed"):
                             k, sp = "vm_pool", "proc_dark_src"
                         elif arm == "explore_poisson_cutpaste":
                             k, sp = "vm_pool", "poisson_src"
@@ -959,6 +960,11 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
         if arm == "explore_proc_dark":
             z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_proc_dark.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+        elif arm == "explore_proc_dark_unvetoed":
+            # Exact causal ablation of Veto Masking on 0-byte analytical synthesis: identical pools, W=255 everywhere
+            z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_proc_dark.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]),
+                  torch.from_numpy(np.full_like(z["w_pure"], 255)))
         elif arm == "explore_poisson_cutpaste":
             z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_poisson_cutpaste.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
@@ -1148,8 +1154,8 @@ def stage_report(cfg: dict):
     ]
     if not df_til.empty and "tiled_vm_core" in set(df_til["arm"]):
         for b_arm in ["tiled_source_core", "tiled_vm_cutpaste", "tiled_vm_iad",
-                      "explore_proc_dark", "explore_poisson_cutpaste", "explore_nnpu",
-                      "explore_dacs_ce", "explore_fmu", "explore_core_calibrated"]:
+                      "explore_proc_dark", "explore_proc_dark_unvetoed", "explore_poisson_cutpaste",
+                      "explore_nnpu", "explore_dacs_ce", "explore_fmu", "explore_core_calibrated"]:
             if b_arm not in set(df_til["arm"]):
                 continue
             for mod in ["both", "mobilenetv3_unet", "resnet18_unet"]:
@@ -1160,6 +1166,58 @@ def stage_report(cfg: dict):
                             f"| {r['A']} | {r['B']} | {r['model']} | {r['metric']} | {r['n_reps']} | "
                             f"{r['delta']:+.4f} | [{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |"
                         )
+
+    lines += [
+        "",
+        "## 5. Causal Veto Ablation & Comparisons for 0-Byte `explore_proc_dark` (Pooled)",
+        "",
+        "| scale | A | B | model | metric | R | delta | 95% CI | p | wins (reps) |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for sc_name, df_sc, b_list in [
+        ("256px", df_all256, ["explore_proc_dark_unvetoed", "tiled_source_core", "target_vm_core_edge"]),
+        ("tiled", df_til, ["explore_proc_dark_unvetoed", "tiled_source_core", "tiled_vm_core", "tiled_vm_iad"]),
+    ]:
+        if df_sc.empty or "explore_proc_dark" not in set(df_sc["arm"]):
+            continue
+        for b_arm in b_list:
+            if b_arm not in set(df_sc["arm"]):
+                continue
+            for mod in ["both", "mobilenetv3_unet", "resnet18_unet"]:
+                for met in ["f1_tol2", "ap_tol2", "ods_f1_tol2"]:
+                    r = _paired_summary(df_sc, "explore_proc_dark", b_arm, "pooled", mod, met, targets=targets)
+                    if r:
+                        lines.append(
+                            f"| {sc_name} | {r['A']} | {r['B']} | {r['model']} | {r['metric']} | {r['n_reps']} | "
+                            f"{r['delta']:+.4f} | [{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |"
+                        )
+
+    # Section 6: In-domain CRACK500 retention & pure-CE DACS confidence audit
+    aux_rows = []
+    for fp in sorted((root / "results").rglob("*.json")):
+        d = read_json(fp)
+        m = d.get("meta", {})
+        c5 = d.get("test", {}).get("crack500_test", {}).get("dice")
+        dq = d.get("extra", {}).get("dacs_ce_q", {})
+        aux_rows.append(dict(
+            arm=m.get("arm"), model=m.get("model"), c5_dice=c5,
+            dacs_q=dq.get("mean_q"), dacs_q_early=dq.get("q_early"), dacs_q_late=dq.get("q_late"),
+        ))
+    if aux_rows:
+        df_aux = pd.DataFrame(aux_rows)
+        lines += [
+            "",
+            "## 6. In-Domain Retention (`crack500_test.dice`) & `explore_dacs_ce` Confidence Audit",
+            "",
+            "| arm | model | crack500_test.dice | dacs_ce mean_q | q_early | q_late | n_files |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for (arm, mod), g in df_aux.groupby(["arm", "model"]):
+            c5m = f"{g['c5_dice'].mean():.4f}" if g["c5_dice"].notna().any() else "-"
+            qm = f"{g['dacs_q'].mean():.4f}" if g["dacs_q"].notna().any() else "-"
+            qe = f"{g['dacs_q_early'].mean():.4f}" if g["dacs_q_early"].notna().any() else "-"
+            ql = f"{g['dacs_q_late'].mean():.4f}" if g["dacs_q_late"].notna().any() else "-"
+            lines.append(f"| {arm} | {mod} | {c5m} | {qm} | {qe} | {ql} | {len(g)} |")
 
     rep_fp = root / "report_explore_v2.md"
     rep_fp.write_text("\n".join(lines) + "\n")
