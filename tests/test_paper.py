@@ -921,7 +921,7 @@ class TestExploreV2(unittest.TestCase):
             # tiled_source_core must run once per (rep, model, seed) = 5*2*3 = 30 (not 90)
             self.assertEqual(sum(j["arm"] == "tiled_source_core" for j in jobs_fast), 30)
 
-            # 3) End-to-end 1-epoch CPU smoke test of all 6 training kinds in train_and_eval_v2
+            # 3) End-to-end 1-epoch CPU smoke test of all training kinds in train_and_eval_v2
             rx = torch.from_numpy(rng.integers(50, 200, size=(4, 256, 256, 3), dtype=np.uint8))
             ry = torch.zeros((4, 256, 256), dtype=torch.uint8); ry[:, 120:124, 40:200] = 1
             roi256 = torch.ones((4, 256, 256), dtype=torch.uint8)
@@ -933,7 +933,8 @@ class TestExploreV2(unittest.TestCase):
 
             with patch.object(ev2, "build_net", side_effect=lambda *a, **k: torch.nn.Conv2d(3, 1, 1)), \
                  patch("torch.cuda.is_available", return_value=False):
-                for kind in ("oracle_conv", "source_only", "vm_pool", "nnpu", "dacs_ce", "fmu"):
+                for kind in ("oracle_conv", "source_only", "vm_pool", "nnpu", "nnpu_exact",
+                             "dacs_ce", "dacs_ce_wide", "fmu", "fmu_srcpool"):
                     out_fp = td / f"res_{kind}.json"
                     res = ev2.train_and_eval_v2(
                         {}, out_fp, rx, ry, rx[:2], ry[:2], ev256, nat_ev,
@@ -944,8 +945,26 @@ class TestExploreV2(unittest.TestCase):
                     self.assertTrue(out_fp.exists())
                     self.assertIn("crkwh100", res["test"])
                     self.assertIn("crkwh100", res["test_tiled"])
-                    if kind == "dacs_ce":
+                    if kind in ("dacs_ce", "dacs_ce_wide"):
                         self.assertIn("dacs_ce_q", res["extra"])
+
+            # Verify thick Proc-Dark width prior produces wider cracks & stratified bg flag works
+            bg_grp = np.array([0, 1, 0], dtype=np.int32)
+            sp_thick = Path(ev2._build_proc_dark_pool_worker(
+                (str(m_fp), bgs, None, str(td / "src_pd_thick.npz"), 6, 9, 0.24, 2, 4.0, (2.0, 5.5), bg_grp)
+            ))
+            z_thick = np.load(sp_thick)
+            meta_thick = common.read_json(sp_thick.with_suffix(".json"))
+            self.assertTrue(meta_thick["stratified_bg"])
+            self.assertGreater(float((z_thick["y_soft"] > 76).mean()), float((zsp["y_soft"] > 76).mean()))
+
+            # Verify exact Kiryo nnPU uses pi_p weight instead of 0.5
+            lg_n = torch.zeros(1, 1, 8, 8)
+            y_n = torch.zeros(1, 1, 8, 8); y_n[:, :, 3:5, 2:6] = 1.0
+            r_n = torch.ones(1, 1, 8, 8)
+            l_exact = float(ev2.pixelwise_nnpu_loss(lg_n, y_n, r_n, pi_p=0.02, exact_prior_weight=True))
+            l_rew = float(ev2.pixelwise_nnpu_loss(lg_n, y_n, r_n, pi_p=0.02, exact_prior_weight=False))
+            self.assertLess(l_exact, l_rew)
 
             # 4) Verify _load_explore2_long & stage_report parse multi-target (target="all") & single-target JSONs
             cfg = {"work_dir": str(td / "work")}

@@ -2,11 +2,11 @@
 
 Exports static batch-1 ONNX models (opset 13, IR <= 7, single-file weights, ORT CPU parity < 1e-4):
   1. iad_student.onnx      (1.05M params, 2.00 MB fp16, 0 B VAE; single-engine generator)
-  2. tinyunet_student.onnx (1.53M params, 1-step latent CoRe-Edge student, fixed t=999)
-  3. taesd_lite_ccic.onnx  (0.33M params, CCIC-only distilled lightweight decoder)
+  2. tinyunet_student.onnx (1.22M params, 1-step latent CoRe-Edge student, fixed t=999)
+  3. taesd_lite_ccic.onnx  (0.32M params, CCIC-only distilled lightweight decoder)
   4. taesd_encoder.onnx    (1.22M params, TAESD encoder used by CoRe-Edge on target patches)
-  5. mobilenetv3_unet.onnx (edge crack segmenter; Hardswish/Hardsigmoid decomposed for TRT 8.2.1)
-  6. resnet18_unet.onnx    (stronger crack segmenter / veto scorer)
+  5. mobilenetv3_unet.onnx (1.70M params, MobileNetV3-Small edge crack segmenter; Hardswish/Hardsigmoid decomposed)
+  6. resnet18_unet.onnx    (14.32M params, stronger crack segmenter / veto scorer)
 
 Packages ONNX models, 20 sample 256x256 patches, and a 100% Python-3.6-compatible trtexec +
 tegrastats + ARM CPU post-processing benchmark kit into:
@@ -611,11 +611,11 @@ Target device: **NVIDIA Jetson Nano 4GB** (Maxwell `sm_53`, JetPack 4.6, TensorR
 ## Contents
 - `onnx/`: 6 static batch-1 TensorRT 8.2.1-compatible ONNX models (opset 13, IR <= 7, verified ORT CPU parity `< 1e-4`):
   - `iad_student.onnx` (`1.05M` params, `2.00 MB` FP16, `0 B` VAE)
-  - `tinyunet_student.onnx` (`1.53M` params, 1-step CoRe-Edge latent student)
-  - `taesd_lite_ccic.onnx` (`0.33M` params, CCIC-only lightweight decoder)
+  - `tinyunet_student.onnx` (`1.22M` params, 1-step CoRe-Edge latent student)
+  - `taesd_lite_ccic.onnx` (`0.32M` params, CCIC-only lightweight decoder)
   - `taesd_encoder.onnx` (`1.22M` params, TAESD encoder for target patches)
-  - `mobilenetv3_unet.onnx` (edge crack segmenter; Hardswish decomposed for TRT 8.2.1)
-  - `resnet18_unet.onnx` (stronger crack segmenter / veto scorer)
+  - `mobilenetv3_unet.onnx` (`1.70M` params, MobileNetV3-Small edge crack segmenter; Hardswish decomposed for TRT 8.2.1)
+  - `resnet18_unet.onnx` (`14.32M` params, stronger crack segmenter / veto scorer)
 - `samples/nano_samples.npz`: 20 `256x256` target patches + masks for ARM CPU post-processing timing.
 - `run_nano_bench.sh`, `bench_cpu_postproc.py`, `parse_nano_stageD.py`: zero-PyTorch, Python 3.6-safe benchmark suite.
 

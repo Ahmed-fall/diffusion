@@ -105,16 +105,16 @@ def _fmt_p(p: float) -> str:
     return f"{p:.4f}"
 
 
-# ============================================================ FIG 1: Quality vs Utility
-def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path) -> pd.DataFrame | None:
+# ============================================================ FIG 1: Quality vs Utility (Strictly Deduplicated Pools)
+def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path, rep_dir: Path | None = None) -> pd.DataFrame | None:
     fp = dev_dir / "quality" / "utility_vs_quality.csv"
     if not fp.exists():
         log(f"[pack] SKIP fig1: {fp} missing")
         return None
     plt = _setup_mpl()
     df = pd.read_csv(fp)
-    g = df[df["lapvar_median"].notna()].copy()
-    if g.empty:
+    g_raw = df[df["lapvar_median"].notna()].copy()
+    if g_raw.empty:
         return None
 
     def _fam(arm: str) -> str:
@@ -129,13 +129,23 @@ def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path) -> pd.DataFrame |
             return "Diagnostic Ablations"
         return "Legacy RGB"
 
-    g["family"] = g["arm"].apply(_fam)
+    g_raw["family"] = g_raw["arm"].apply(_fam)
+    # Deduplicate strictly by unique pool (pool_def, rep, n), averaging delta_dice across backbones/arms
+    # so each unique generative pool contributes exactly 1 independent observation (eliminates pseudoreplication).
+    g = g_raw.groupby(["pool_def", "rep", "n"], as_index=False).agg(
+        delta_dice=("delta_dice", "mean"),
+        kid=("kid", "first"),
+        crack_kid=("crack_kid", "first"),
+        lapvar_median=("lapvar_median", "first"),
+        align_iou_median=("align_iou_median", "first"),
+        family=("family", "first"),
+    )
     fam_style = {
-        "Legacy RGB": (PAL["grey"], "o", 18),
-        "Diagnostic Ablations": (PAL["sky"], "s", 20),
-        "SD v1.5 + LoRA": (PAL["orange"], "^", 24),
-        "CoRe-Edge (Ours)": (PAL["blue"], "D", 26),
-        "IAD (VAE-Free)": (PAL["green"], "*", 48),
+        "Legacy RGB": (PAL["grey"], "o", 22),
+        "Diagnostic Ablations": (PAL["sky"], "s", 24),
+        "SD v1.5 + LoRA": (PAL["orange"], "^", 28),
+        "CoRe-Edge (Ours)": (PAL["blue"], "D", 30),
+        "IAD (VAE-Free)": (PAL["green"], "*", 52),
     }
 
     fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.3), sharey=True)
@@ -148,12 +158,12 @@ def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path) -> pd.DataFrame |
     for ax, (col, xlabel, title) in zip(axes, panels):
         sub = g[[col, "delta_dice", "family"]].dropna()
         r = sps.spearmanr(sub[col], sub["delta_dice"])
-        corr_rows.append(dict(metric=col, rho=float(r.statistic), p=float(r.pvalue), n=len(sub)))
+        corr_rows.append(dict(metric=col, scope="dedup_gen_pools", rho=float(r.statistic), p=float(r.pvalue), n=len(sub)))
         for fam, (color, marker, sz) in fam_style.items():
             fsub = sub[sub["family"] == fam]
             if len(fsub):
                 ax.scatter(fsub[col], fsub["delta_dice"], c=color, marker=marker, s=sz,
-                           alpha=0.72, edgecolors="white", linewidths=0.3, label=fam)
+                           alpha=0.76, edgecolors="white", linewidths=0.35, label=fam)
         # OLS trend guide (visual only; Spearman rho is primary statistic)
         if sub[col].nunique() > 1:
             z = np.polyfit(sub[col].to_numpy(), sub["delta_dice"].to_numpy(), 1)
@@ -165,9 +175,31 @@ def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path) -> pd.DataFrame |
         ax.grid(True)
         p_txt = f"p = {r.pvalue:.1e}" if r.pvalue < 0.001 else f"p = {r.pvalue:.3f}"
         box_c = "#E8F5E9" if r.statistic > 0.15 else ("#FFEBEE" if r.statistic < -0.15 else "#F5F5F5")
-        ax.text(0.04, 0.94, f"Spearman $\\rho$ = {r.statistic:+.3f}\n{p_txt} (n={len(sub)})",
+        ax.text(0.04, 0.94, f"Spearman $\\rho$ = {r.statistic:+.3f}\n{p_txt} (n={len(sub)} pools)",
                 transform=ax.transAxes, va="top", ha="left", fontsize=8,
                 bbox=dict(boxstyle="round,pad=0.3", fc=box_c, ec="#BBBBBB", lw=0.7))
+
+    # Also log crack_kid on deduplicated generative pools and per-backbone deduplicated stats
+    for col in ("crack_kid",):
+        sub = g[[col, "delta_dice"]].dropna()
+        if len(sub) >= 4:
+            r = sps.spearmanr(sub[col], sub["delta_dice"])
+            corr_rows.append(dict(metric=col, scope="dedup_gen_pools", rho=float(r.statistic), p=float(r.pvalue), n=len(sub)))
+    for mod, gm in g_raw.groupby("model"):
+        gm_d = gm.groupby(["pool_def", "rep", "n"], as_index=False).agg(
+            delta_dice=("delta_dice", "mean"), kid=("kid", "first"), crack_kid=("crack_kid", "first"),
+            lapvar_median=("lapvar_median", "first"), align_iou_median=("align_iou_median", "first"),
+        )
+        for col in ("kid", "crack_kid", "lapvar_median", "align_iou_median"):
+            sub = gm_d[[col, "delta_dice"]].dropna()
+            if len(sub) >= 4:
+                r = sps.spearmanr(sub[col], sub["delta_dice"])
+                corr_rows.append(dict(metric=col, scope=f"dedup_{mod}", rho=float(r.statistic), p=float(r.pvalue), n=len(sub)))
+
+    cdf = pd.DataFrame(corr_rows)
+    if rep_dir is not None:
+        rep_dir.mkdir(parents=True, exist_ok=True)
+        cdf.to_csv(rep_dir / "fig1_dedup_correlations.csv", index=False)
 
     axes[0].set_ylabel(r"Downstream $\Delta$ CRACK500 Dice (vs. Real-Strong)")
     handles, labels = axes[0].get_legend_handles_labels()
@@ -175,7 +207,7 @@ def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path) -> pd.DataFrame |
                ncol=len(labels), frameon=False)
     fig.tight_layout(rect=[0, 0, 1, 0.96])
     _save_fig(fig, fig_dir, "fig1_quality_vs_utility")
-    return pd.DataFrame(corr_rows)
+    return cdf[cdf["scope"] == "dedup_gen_pools"].reset_index(drop=True)
 
 
 # ============================================================ FIG 2: Generated Synthesis Visual Gallery
@@ -188,20 +220,24 @@ def _overlay_mask_contour(rgb_u8: np.ndarray, mask01: np.ndarray, color=(0, 255,
     return out
 
 
-def make_fig2_generated_gallery(dev_cfg: dict, fig_dir: Path):
-    """Visual gallery of generated cracks: method comparison, counterfactual physics, and IAD diversity."""
+def make_fig2_generated_gallery(dev_cfg: dict, fig_dir: Path, conf_dir: Path | None = None):
+    """Visual gallery of generated cracks: method comparison (incl. Proc-Dark), counterfactual physics, and IAD diversity."""
     plt = _setup_mpl()
     wd = work_dir(dev_cfg)
 
-    # Panel A: Compare real vs Cut-Paste vs Legacy RGB vs SD v1.5 vs CoRe-Edge vs IAD (from cached rep0 N50 pools)
+    # Panel A: Compare real vs Cut-Paste vs Legacy RGB vs SD v1.5 vs CoRe-Edge vs IAD vs Proc-Dark (0 B)
     pool_candidates = [
         ("Real\n(CRACK500)", None, None),
         ("Cut-Paste\n(Real Crack)", wd / "pools/raw/control_cutpaste_500_bgc50/rep0_N50.npz", "mask"),
         ("Legacy RGB\n(+Texture)", wd / "pools/raw/ours_taesd_base_tex1_1500_bgc50/rep0_N50.npz", "mask"),
         ("SD v1.5 + LoRA\n(2.03 GB, 2.3 s)", wd / "sd/rep0_N50/raw_1500_bgc50.npz", "relabel"),
-        ("CoRe-Edge\n(Ours, 1.8 ms)", wd / "pools/raw/ours_taesd_lite_base_tex0_1500_bgc50_photometric_cf_s4/rep0_N50.npz", "soft_cf"),
-        ("IAD (Ours)\n(2.0 MB, 2.6ms)", wd / "pools/raw/iad_ours_iad_s4_cpl1_1500_bgc50/rep0_N50.npz", "soft_cf"),
+        ("CoRe-Edge\n(5.3 MB, 1.8 ms)", wd / "pools/raw/ours_taesd_lite_base_tex0_1500_bgc50_photometric_cf_s4/rep0_N50.npz", "soft_cf"),
+        ("IAD (Ours)\n(2.0 MB, 2.6 ms)", wd / "pools/raw/iad_ours_iad_s4_cpl1_1500_bgc50/rep0_N50.npz", "soft_cf"),
     ]
+    if conf_dir is not None:
+        pd_fp = conf_dir / "explore_v2" / "pools" / "rep0_N50" / "source_proc_dark.npz"
+        if pd_fp.exists():
+            pool_candidates.append(("Proc-Dark (Ours)\n(0 B, Analytical)", pd_fp, "y_soft"))
 
     # Collect up to 3 visually rich samples per column (selecting medium crack area 1.5%-7% so cracks are crisp)
     n_rows = 3
@@ -538,7 +574,7 @@ def make_fig3_veto_and_contamination(dev_dir: Path, conf_dir: Path, fig_dir: Pat
         ax.grid(True)
     axes[0].set_ylabel(r"Causal Veto Gain $\Delta$ F1@tol2 (VM-UDA $-$ Unvetoed)")
     axes[1].legend(loc="upper left", frameon=True, framealpha=0.9)
-    fig.suptitle("Contamination–Veto Law Across 8 Cross-Domain Datasets (5 Dev + 3 Sealed)",
+    fig.suptitle("Contamination–Veto Dose–Response Across 8 Cross-Domain Datasets (5 Dev + 3 Sealed)",
                  fontsize=10.5, fontweight="bold", y=1.02)
     fig.tight_layout()
     _save_fig(fig, fig_dir, "fig3b_contamination_dose_response")
@@ -635,13 +671,31 @@ def make_fig5_sealed_per_target_dacs(conf_dir: Path, fig_dir: Path):
     plt = _setup_mpl()
     lg = pd.read_csv(res_fp)
 
-    # Append exploratory DACS and Oracle if present
+    # Append exploratory DACS and converged 80-epoch Oracle (falling back to 25-epoch Oracle if absent)
     from .confirm import load_long
     if exp_dir.exists():
         exp_df = load_long(exp_dir, ["crkwh100", "crackls315", "stone331"],
                            ["f1_tol2", "ap_tol2", "ap_full", "ods_f1_tol2", "dice"])
         if not exp_df.empty:
             lg = pd.concat([lg, exp_df], ignore_index=True)
+
+    orc_arm_name, orc_label = "explore_oracle", "Target-Supervised Oracle (25 ep)"
+    orc80_dir = conf_dir / "explore_v2" / "results" / "explore_oracle_conv"
+    if orc80_dir.exists() and any(orc80_dir.glob("*.json")):
+        o_rows = []
+        for fp in sorted(orc80_dir.glob("*.json")):
+            d = read_json(fp)
+            m = d.get("meta", {})
+            t = m.get("target")
+            sc = d.get("test", {}).get(t)
+            if isinstance(sc, dict):
+                o_rows.append(dict(
+                    arm="explore_oracle_conv", rep=int(m.get("rep", -1)), model=m["model"], seed=int(m["seed"]),
+                    target=t, f1_tol2=float(sc["f1_tol2"]), ap_tol2=float(sc["ap_tol2"]),
+                ))
+        if o_rows:
+            lg = pd.concat([lg, pd.DataFrame(o_rows)], ignore_index=True)
+            orc_arm_name, orc_label = "explore_oracle_conv", "Converged Oracle (80 ep)"
 
     arms_order = [
         ("source_core_edge_ccicenc", "Source-Only", PAL["grey"]),
@@ -676,14 +730,14 @@ def make_fig5_sealed_per_target_dacs(conf_dir: Path, fig_dir: Path):
                        color=col, edgecolor="white", linewidth=0.5,
                        label=alab if (r_idx == 0 and c_idx == 0) else None)
             # Oracle horizontal ceiling ticks per backbone
-            orc = sub[sub.arm == "explore_oracle"]
+            orc = sub[sub.arm == orc_arm_name]
             if not orc.empty:
                 for m_idx, mod in enumerate(("mobilenetv3_unet", "resnet18_unet")):
                     ov = orc[orc.model == mod][met].mean()
                     if not np.isnan(ov):
                         ax.hlines(ov, x_mods[m_idx] - 0.42, x_mods[m_idx] + 0.42,
                                   colors=PAL["vermilion"], linestyles="--", lw=1.4,
-                                  label="Target-Supervised Oracle" if (r_idx == 0 and c_idx == 0 and m_idx == 0) else None)
+                                  label=orc_label if (r_idx == 0 and c_idx == 0 and m_idx == 0) else None)
             if r_idx == 0:
                 ax.set_title(ttitle, fontsize=9.5)
             if c_idx == 0:
@@ -756,26 +810,28 @@ def _collect_workstation_efficiency(dev_dir: Path) -> list[dict]:
                 pass
         return float(np.median(vals)) if vals else fallback
 
+    sd_ccic = _dice_n10("sd_relabel_ccicenc_strong")
+    use_ccic_matched = not np.isnan(sd_ccic)
     return [
         dict(
             name="SD v1.5 + LoRA (30-step)",
-            short="SD v1.5 + LoRA",
+            short=("SD v1.5 + LoRA (+CCIC)" if use_ccic_matched else "SD v1.5 + LoRA (ImgNet)"),
             engines="3 (Text+UNet+VAE)",
             params_m=1066.0,
             fp16_mb=2033.0,
             vae_mb=160.0,
             gpu_ms=_median_meta("sd/rep*_N*/raw_*.json", "gpu_ms_per_img", 2298.44),
             gpu_j=_median_meta("sd/rep*_N*/raw_*.json", "gpu_joules_per_img", 413.98),
-            dice_n10=_dice_n10("sd_relabel_strong"),
+            dice_n10=(sd_ccic if use_ccic_matched else _dice_n10("sd_relabel_strong")),
             color=PAL["orange"],
             marker="^",
         ),
         dict(
             name="Legacy 1-Step + TAESD",
-            short="Legacy RGB + TAESD",
+            short="Legacy RGB + TAESD (ImgNet)",
             engines="3 (Enc+UNet+TAESD)",
-            params_m=3.97,
-            fp16_mb=7.57,
+            params_m=3.668,
+            fp16_mb=7.00,
             vae_mb=4.65,
             gpu_ms=_median_meta("pools/raw/ours_taesd_base_tex1_*/rep*_N*.json", "gpu_ms_per_img", 5.80),
             gpu_j=_median_meta("pools/raw/ours_taesd_base_tex1_*/rep*_N*.json", "gpu_joules_per_img", 0.55),
@@ -785,27 +841,27 @@ def _collect_workstation_efficiency(dev_dir: Path) -> list[dict]:
         ),
         dict(
             name="CoRe-Edge (TinyUNet + TAESD-Lite)",
-            short="CoRe-Edge (Ours)",
+            short=("CoRe-Edge (+CCIC)" if use_ccic_matched else "CoRe-Edge (ImgNet)"),
             engines="3 (Enc+UNet+Lite)",
-            params_m=3.08,
-            fp16_mb=5.87,
+            params_m=2.767,
+            fp16_mb=5.28,
             vae_mb=2.95,
             gpu_ms=_median_meta("pools/raw/ours_taesd_lite_base_tex0_*_photometric_cf_s4/rep*_N*.json", "gpu_ms_per_img", 3.15),
             gpu_j=_median_meta("pools/raw/ours_taesd_lite_base_tex0_*_photometric_cf_s4/rep*_N*.json", "gpu_joules_per_img", 0.284),
-            dice_n10=_dice_n10("core_edge_ccicenc_strong"),
+            dice_n10=(_dice_n10("core_edge_ccicenc_strong") if use_ccic_matched else _dice_n10("core_edge_strong")),
             color=PAL["blue"],
             marker="D",
         ),
         dict(
             name="IAD (VAE-Free Single Engine)",
-            short="IAD (Ours, 0 B VAE)",
+            short=("IAD, 0 B VAE (+CCIC)" if use_ccic_matched else "IAD, 0 B VAE (ImgNet)"),
             engines="1 (Single Engine)",
             params_m=1.049,
             fp16_mb=2.002,
             vae_mb=0.0,
             gpu_ms=_median_meta("pools/raw/iad_ours_iad_s4_cpl1_*/rep*_N*.json", "gpu_ms_per_img", 2.603),
             gpu_j=_median_meta("pools/raw/iad_ours_iad_s4_cpl1_*/rep*_N*.json", "gpu_joules_per_img", 0.700),
-            dice_n10=_dice_n10("iad_cpl_ccicenc_strong"),
+            dice_n10=(_dice_n10("iad_cpl_ccicenc_strong") if use_ccic_matched else _dice_n10("iad_cpl_strong")),
             color=PAL["green"],
             marker="*",
         ),
@@ -862,11 +918,19 @@ def make_fig6_efficiency_pareto(dev_dir: Path, fig_dir: Path, nano_stageD_json: 
     if stageD_nano.get("pipelines", {}).get("MAXN"):
         for p in stageD_nano["pipelines"]["MAXN"]:
             if "CoRe-Edge" in p["name"]:
-                nano_bars.append(("CoRe-Edge\n(TAESD-Lite)", p["gpu_ms"], PAL["blue"]))
+                e2e_ms = float(p["gpu_ms"]) + float(p.get("cpu_post_ms", 0.0))
+                nano_bars.append(("CoRe-Edge\n(Amort. E2E)", e2e_ms, PAL["blue"]))
             elif "IAD" in p["name"]:
-                nano_bars.append(("IAD (Ours)\n(0 B VAE)", p["gpu_ms"], PAL["green"]))
+                e2e_ms = float(p["gpu_ms"]) + float(p.get("cpu_post_ms", 0.0))
+                nano_bars.append(("IAD (0 B VAE)\n(Single E2E)", e2e_ms, PAL["green"]))
             elif "MobileNetV3" in p["name"]:
-                nano_bars.append(("MobileNetV3\nSegmenter", p["gpu_ms"], PAL["purple"]))
+                nano_bars.append(("MobileNetV3-Small\nSegmenter (GPU)", float(p["gpu_ms"]), PAL["purple"]))
+    proc_maxn_fp = ROOT / "experiments" / "jetson_nano_stageD" / "results" / "proc_dark_maxn.json"
+    if proc_maxn_fp.exists():
+        pm = read_json(proc_maxn_fp)
+        pm_rec = pm.get("pool_multicore_with_veto") or pm.get("pool_multicore")
+        if pm_rec and "ms_per_img" in pm_rec:
+            nano_bars.append(("Proc-Dark (0 B)\n(4-Core CPU E2E)", float(pm_rec["ms_per_img"]), PAL["vermilion"]))
     if nano_bars:
         ys = np.arange(len(nano_bars))[::-1]
         for idx, (lab, ms, col) in enumerate(nano_bars):
@@ -902,14 +966,15 @@ def make_fig6_efficiency_pareto(dev_dir: Path, fig_dir: Path, nano_stageD_json: 
 
 # ============================================================ FIG 7: Qualitative Sealed Predictions (TP/FP/FN)
 def _tp_fp_fn_overlay(rgb_u8: np.ndarray, gt01: np.ndarray, pred01: np.ndarray, roi01: np.ndarray) -> np.ndarray:
-    """Color-coded segmentation overlay (tol=2 dilated for 1-px skeleton visibility):
+    """Color-coded segmentation overlay (exact 2-px Chebyshev 5x5 tolerance matching Eq. 11):
     TP = bright green, FP = crimson red, FN = cyan; outside ROI darkened."""
     from scipy.ndimage import binary_dilation
+    cheb = np.ones((3, 3), dtype=bool)
     r = roi01 > 0
     gt = (gt01 > 0) & r
     pr = (pred01 > 0) & r
-    near_gt = binary_dilation(gt, iterations=2)
-    near_pr = binary_dilation(pr, iterations=2)
+    near_gt = binary_dilation(gt, structure=cheb, iterations=2)
+    near_pr = binary_dilation(pr, structure=cheb, iterations=2)
     tp = pr & near_gt
     fp = pr & (~near_gt)
     fn = gt & (~near_pr)
@@ -980,10 +1045,19 @@ def make_fig7_qualitative_predictions(conf_cfg: dict, fig_dir: Path, vis_cache: 
         scaler = make_grad_scaler(dt)
         best_vd, best_thr, best_st = -1.0, 0.5, None
         tpool, dacs_tx, dacs_rt, teacher = None, None, None, None
-        if mode in ("vm_core", "vm_cutpaste"):
-            z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{tgt}_{'vm_core_edge' if mode == 'vm_core' else 'vm_cutpaste'}.npz")
+        if mode in ("vm_core", "vm_cutpaste", "proc_dark"):
+            if mode == "proc_dark":
+                epdir = work_dir(conf_cfg) / "explore_v2" / "pools" / f"rep{rep}_N{n}"
+                z = np.load(epdir / f"{tgt}_proc_dark.npz")
+                zs = np.load(epdir / "source_proc_dark.npz")
+                loc_src_pool = (torch.from_numpy(zs["imgs"]), torch.from_numpy(zs["y_soft"]), 255.0)
+            else:
+                z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{tgt}_{'vm_core_edge' if mode == 'vm_core' else 'vm_cutpaste'}.npz")
+                loc_src_pool = src_pool
             tpool = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
-        elif mode == "dacs":
+        else:
+            loc_src_pool = src_pool
+        if mode == "dacs":
             z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{tgt}_pseudo.npz")
             dacs_tx = torch.from_numpy(z["imgs"])
             dacs_rt = torch.from_numpy((z["w_pure"] > 127).astype(np.uint8))
@@ -1009,11 +1083,11 @@ def make_fig7_qualitative_predictions(conf_cfg: dict, fig_dir: Path, vis_cache: 
                         loss = masked_bce_dice_loss(lg, yb.clamp(0, 1), torch.ones_like(yb))
                     opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0); scaler.step(opt); scaler.update()
-            elif mode in ("vm_core", "vm_cutpaste"):
+            elif mode in ("vm_core", "vm_cutpaste", "proc_dark"):
                 tx, ty, tw = tpool
-                ri, si, ti = torch.randint(0, len(rx), (100,)), torch.randint(0, len(src_pool[0]), (50,)), torch.randint(0, len(tx), (50,))
-                bx = torch.cat([rx[ri].float(), src_pool[0][si].float(), tx[ti].float()])
-                by = torch.cat([ry[ri].float(), src_pool[1][si].float() / src_pool[2], ty[ti].float() / 255.0])
+                ri, si, ti = torch.randint(0, len(rx), (100,)), torch.randint(0, len(loc_src_pool[0]), (50,)), torch.randint(0, len(tx), (50,))
+                bx = torch.cat([rx[ri].float(), loc_src_pool[0][si].float(), tx[ti].float()])
+                by = torch.cat([ry[ri].float(), loc_src_pool[1][si].float() / loc_src_pool[2], ty[ti].float() / 255.0])
                 bw = torch.cat([torch.ones((150, 256, 256)), tw[ti].float() / 255.0])
                 perm = torch.randperm(200)
                 bx, by, bw = bx[perm], by[perm], bw[perm]
@@ -1063,6 +1137,8 @@ def make_fig7_qualitative_predictions(conf_cfg: dict, fig_dir: Path, vis_cache: 
         return net.eval(), float(best_thr)
 
     src_net, src_thr = _fit_or_load("source_r0_s0", "source")
+    has_proc_dark = all((work_dir(conf_cfg) / "explore_v2" / "pools" / f"rep{rep}_N{n}" / f"{t}_proc_dark.npz").exists()
+                        for t in targets) and (work_dir(conf_cfg) / "explore_v2" / "pools" / f"rep{rep}_N{n}" / "source_proc_dark.npz").exists()
     strip_rows = []
     for tgt, tname in [("crkwh100", "CRKWH100"), ("crackls315", "CrackLS315"), ("stone331", "Stone331")]:
         zt = np.load(vroot / "evalsets" / f"{tgt}_test.npz")
@@ -1078,20 +1154,26 @@ def make_fig7_qualitative_predictions(conf_cfg: dict, fig_dir: Path, vis_cache: 
         vm_net, vm_thr = _fit_or_load(f"vm_core_{tgt}_r0_s0", "vm_core", tgt)
         p_vm = (predict(vm_net, tx_t).float().numpy() >= vm_thr)
         del vm_net
+        p_pd = None
+        if has_proc_dark:
+            pd_net, pd_thr = _fit_or_load(f"proc_dark_{tgt}_r0_s0", "proc_dark", tgt)
+            p_pd = (predict(pd_net, tx_t).float().numpy() >= pd_thr)
+            del pd_net
         torch.cuda.empty_cache()
 
-        # Select 2 representative test images with visible cracks
+        # Select 2 representative test images with visible cracks (Chebyshev 5x5 tol=2)
         from scipy.ndimage import binary_dilation
+        cheb = np.ones((3, 3), dtype=bool)
         img_gains = []
         for i in range(len(tx)):
             gt = (ty[i] > 0) & (tr[i] > 0)
             if gt.sum() < 40:
                 img_gains.append(-999.0); continue
-            ngt = binary_dilation(gt, iterations=2)
+            ngt = binary_dilation(gt, structure=cheb, iterations=2)
             def _f1(pr):
                 pr = pr & (tr[i] > 0)
                 tp_p = (pr & ngt).sum()
-                rec = (gt & binary_dilation(pr, iterations=2)).sum() / max(gt.sum(), 1)
+                rec = (gt & binary_dilation(pr, structure=cheb, iterations=2)).sum() / max(gt.sum(), 1)
                 prec = tp_p / max(pr.sum(), 1)
                 return 2 * prec * rec / max(prec + rec, 1e-9)
             f_vm, f_src = _f1(p_vm[i]), _f1(p_src[i])
@@ -1099,14 +1181,16 @@ def make_fig7_qualitative_predictions(conf_cfg: dict, fig_dir: Path, vis_cache: 
         picks = sorted(range(len(tx)), key=lambda i: -img_gains[i])[:2]
         for k_idx, pi in enumerate(picks):
             strip_rows.append((f"{tname}\n(#{k_idx + 1})", tx[pi], ty[pi], tr[pi],
-                               p_src[pi], p_cp[pi], p_da[pi], p_vm[pi]))
+                               p_src[pi], p_cp[pi], p_da[pi], p_vm[pi],
+                               (p_pd[pi] if p_pd is not None else None)))
     del src_net
     torch.cuda.empty_cache()
 
-    fig, axes = plt.subplots(len(strip_rows), 6, figsize=(11.2, 1.9 * len(strip_rows)))
+    n_cols = 7 if has_proc_dark else 6
+    fig, axes = plt.subplots(len(strip_rows), n_cols, figsize=(1.85 * n_cols, 1.9 * len(strip_rows)))
     col_t = ["Input Test Image", "Ground Truth\n(Max-Pooled)", "Source-Only", "VM-CutPaste",
-             "DACS ($\\tau=0.80$)", "VM-UDA (Ours)"]
-    for r_idx, (lab, im, gt, roi, ps, pc, pd_, pv) in enumerate(strip_rows):
+             "DACS ($\\tau=0.80$)", "VM-UDA (CoRe)"] + (["Proc-Dark + Veto\n(0 B, Analytical)"] if has_proc_dark else [])
+    for r_idx, (lab, im, gt, roi, ps, pc, pd_, pv, ppd) in enumerate(strip_rows):
         gt_vis = _overlay_mask_contour(im, (gt > 0) & (roi > 0), color=(255, 255, 0))
         panels = [
             im,
@@ -1115,7 +1199,7 @@ def make_fig7_qualitative_predictions(conf_cfg: dict, fig_dir: Path, vis_cache: 
             _tp_fp_fn_overlay(im, gt, pc, roi),
             _tp_fp_fn_overlay(im, gt, pd_, roi),
             _tp_fp_fn_overlay(im, gt, pv, roi),
-        ]
+        ] + ([_tp_fp_fn_overlay(im, gt, ppd, roi)] if has_proc_dark and ppd is not None else [])
         for c_idx, arr in enumerate(panels):
             ax = axes[r_idx, c_idx]
             ax.imshow(arr)
@@ -1390,8 +1474,8 @@ def build_paper_pack(
     tab_dir.mkdir(parents=True, exist_ok=True)
     rep_dir.mkdir(parents=True, exist_ok=True)
 
-    corr_df = make_fig1_quality_vs_utility(dev_dir, fig_dir)
-    make_fig2_generated_gallery(dev_cfg, fig_dir)
+    corr_df = make_fig1_quality_vs_utility(dev_dir, fig_dir, rep_dir=rep_dir)
+    make_fig2_generated_gallery(dev_cfg, fig_dir, conf_dir=conf_dir)
     make_fig3_veto_and_contamination(dev_dir, conf_dir, fig_dir)
     make_fig4_sealed_forest(conf_dir, fig_dir)
     make_fig5_sealed_per_target_dacs(conf_dir, fig_dir)
@@ -1419,8 +1503,17 @@ def build_paper_pack(
         conf_dir / "confirm" / "secondary.csv",
         conf_dir / "vm_uda" / "veto_audit.csv",
         conf_dir / "explore" / "report_explore.md",
+        conf_dir / "explore_v2" / "report_explore_v2.md",
+        conf_dir / "explore_v2" / "tab_explore_v2.csv",
+        conf_dir / "explore_v2" / "results_256.csv",
+        conf_dir / "explore_v2" / "results_tiled.csv",
+        conf_dir / "explore_v2" / "comparisons_256.csv",
+        conf_dir / "explore_v2" / "comparisons_tiled.csv",
+        conf_dir / "explore_v2" / "native_gt_audit.json",
         conf_dir / "run1_masks" / "confirm" / "report_confirmatory.md",
     ]
+    for fp in sorted((dev_dir / "ccic_pretrain").glob("*.json")) if (dev_dir / "ccic_pretrain").exists() else []:
+        copy_list.append(fp)
     for p in range(1, 6):
         copy_list.append(dev_dir / "stats" / f"report_phase{p}.md")
     for src in copy_list:

@@ -48,6 +48,7 @@ phases:
       - {arm: core_edge_ccicenc_strong, pool: core_edge, encoder: ccic, n_levels: low}
       - {arm: sd_strong, pool: sd, n_levels: low}
       - {arm: sd_relabel_strong, pool: sd_relabel, n_levels: low}
+      - {arm: sd_relabel_ccicenc_strong, pool: sd_relabel, encoder: ccic, n_levels: low}
       # New VAE-free IAD (Coupled) arms (300 total seg jobs)
       - {arm: iad_cpl_strong, pool: iad_cpl, n_levels: low}
       - {arm: iad_cpl_ccicenc_strong, pool: iad_cpl, encoder: ccic, n_levels: low}
@@ -67,6 +68,8 @@ phases:
       - {name: I3_iad_vs_sd, family: iad_vs_sd, a: iad_cpl_strong, b: sd_strong, n_levels: low}
       - {name: I3_iad_vs_sd_relabel, family: iad_vs_sd, a: iad_cpl_strong, b: sd_relabel_strong, n_levels: low}
       - {name: I3_iad_ccicenc_vs_sd_relabel, family: iad_vs_sd, a: iad_cpl_ccicenc_strong, b: sd_relabel_strong, n_levels: low}
+      - {name: I3_iad_ccicenc_vs_sd_relabel_ccicenc, family: iad_vs_sd, a: iad_cpl_ccicenc_strong, b: sd_relabel_ccicenc_strong, n_levels: low}
+      - {name: I3_core_ccicenc_vs_sd_relabel_ccicenc, family: iad_vs_sd, a: core_edge_ccicenc_strong, b: sd_relabel_ccicenc_strong, n_levels: low}
       - {name: I4_iad_vs_ctrl_cfd, family: iad_cross, a: iad_cpl_strong, b: best_control,
          n_levels: low, metric: cfd.f1_tol2,
          controls: [real_strong, cutpaste_strong, poisson_strong, bgneg_strong, ccicenc_strong]}

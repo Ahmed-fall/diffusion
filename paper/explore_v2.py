@@ -65,16 +65,29 @@ ALL_ARMS = [
     "explore_oracle_conv",
     "explore_proc_dark",
     "explore_proc_dark_unvetoed",
+    "explore_proc_dark_thick",
     "explore_poisson_cutpaste",
     "explore_nnpu",
+    "explore_nnpu_exact",
     "explore_dacs_ce",
+    "explore_dacs_ce_wide",
     "explore_fmu",
+    "explore_fmu_srcpool",
     "explore_core_calibrated",
     "tiled_source_core",
     "tiled_vm_core",
     "tiled_vm_iad",
     "tiled_vm_cutpaste",
 ]
+
+REVIEWER_FIX_ARMS = [
+    "explore_proc_dark_thick",
+    "explore_nnpu_exact",
+    "explore_dacs_ce_wide",
+    "explore_fmu_srcpool",
+]
+
+WIDE_THR_GRID = np.concatenate([np.linspace(0.01, 0.19, 10), np.linspace(0.20, 0.80, 13)])
 
 
 def explore2_root(cfg: dict) -> Path:
@@ -95,6 +108,7 @@ def procedural_darkening_sample(
     rng: np.random.Generator,
     r_max: float = 0.85,
     sigma_d: float = 4.0,
+    width_range: tuple[float, float] = (0.75, 2.20),
 ) -> tuple[np.ndarray, np.ndarray]:
     """Zero-parameter analytical multiplicative reflectance darkening on a thin stochastic walk.
 
@@ -107,7 +121,8 @@ def procedural_darkening_sample(
     m_bin = thin_mask > 0.5
     dist = distance_transform_edt(~m_bin).astype(np.float32)
 
-    width = float(rng.uniform(0.75, 2.20))
+    w_lo, w_hi = float(width_range[0]), float(width_range[1])
+    width = float(rng.uniform(w_lo, w_hi))
     depth = float(rng.uniform(0.28, 0.72))
 
     n1 = gaussian_filter(rng.standard_normal((H, W)).astype(np.float32), sigma=float(rng.uniform(2.5, 5.0)))
@@ -116,7 +131,7 @@ def procedural_darkening_sample(
     n2 = n2 / (float(n2.std()) + 1e-6)
     mod = np.clip(1.0 + 0.28 * n1 + 0.18 * n2, 0.35, 1.45)
 
-    w_map = np.clip(width * (1.0 + 0.25 * n2), 0.55, 3.0)
+    w_map = np.clip(width * (1.0 + 0.25 * n2), max(0.55, 0.7 * w_lo), max(3.0, 1.35 * w_hi))
     profile = np.exp(-0.5 * (dist / w_map) ** 2).astype(np.float32)
     r_proc = np.clip(depth * profile * mod, 0.0, r_max) * hole.astype(np.float32)
 
@@ -138,19 +153,36 @@ def _make_hole(mask01: np.ndarray, dilate_px: int = 6, feather: float = 4.0) -> 
 
 
 def _build_proc_dark_pool_worker(args: tuple) -> str:
-    masks_npy, bgs, psrc, out_fp, n_samples, seed, tau_veto, dilate_px, sigma_d = args
+    if len(args) == 9:
+        masks_npy, bgs, psrc, out_fp, n_samples, seed, tau_veto, dilate_px, sigma_d = args
+        width_range, bg_groups = (0.75, 2.20), None
+    else:
+        masks_npy, bgs, psrc, out_fp, n_samples, seed, tau_veto, dilate_px, sigma_d, width_range, bg_groups = args
     out_fp = Path(out_fp)
     if out_fp.exists():
         return str(out_fp)
     raw_masks = np.load(masks_npy).astype(np.float32)
-    holes = [_make_hole(m, dilate_px=6, feather=4.0) for m in raw_masks]
+    # For thick width priors, widen the feathered corridor and spatial taper proportionally so cracks are not clipped
+    w_hi = float(width_range[1])
+    hole_dil = max(6, int(round(w_hi * 2.2)))
+    eff_sigma_d = max(float(sigma_d), float(w_hi) * 1.4)
+    holes = [_make_hole(m, dilate_px=hole_dil, feather=4.0) for m in raw_masks]
     rng = np.random.default_rng(seed)
     imgs, ys, ws = [], [], []
     n_bg, n_m = len(bgs), len(raw_masks)
+    g0 = np.nonzero(bg_groups == 0)[0] if bg_groups is not None else None
+    g1 = np.nonzero(bg_groups == 1)[0] if bg_groups is not None else None
+    strat = (g0 is not None and g1 is not None and len(g0) > 0 and len(g1) > 0)
     for k in range(n_samples):
-        bi = int(rng.integers(0, n_bg))
+        if strat:
+            pool_idx = g1 if (k % 2 == 0) else g0
+            bi = int(pool_idx[int(rng.integers(0, len(pool_idx)))])
+        else:
+            bi = int(rng.integers(0, n_bg))
         mi = k % n_m
-        syn_u8, soft_u8 = procedural_darkening_sample(bgs[bi], raw_masks[mi], holes[mi], rng, sigma_d=sigma_d)
+        syn_u8, soft_u8 = procedural_darkening_sample(
+            bgs[bi], raw_masks[mi], holes[mi], rng, sigma_d=eff_sigma_d, width_range=width_range
+        )
         if psrc is not None:
             y_p, w_p = build_veto_supervision(
                 soft_u8, holes[mi], psrc[bi], tau_veto=tau_veto, dilate_px=dilate_px,
@@ -161,10 +193,16 @@ def _build_proc_dark_pool_worker(args: tuple) -> str:
         else:
             ys.append(soft_u8)
         imgs.append(syn_u8)
+    ys_arr = np.stack(ys)
     if psrc is not None:
-        save_npz_atomic(out_fp, imgs=np.stack(imgs), y_pure=np.stack(ys), w_pure=np.stack(ws))
+        save_npz_atomic(out_fp, imgs=np.stack(imgs), y_pure=ys_arr, w_pure=np.stack(ws))
     else:
-        save_npz_atomic(out_fp, imgs=np.stack(imgs), y_soft=np.stack(ys))
+        save_npz_atomic(out_fp, imgs=np.stack(imgs), y_soft=ys_arr)
+    write_json(out_fp.with_suffix(".json"), dict(
+        width_range=list(width_range), hole_dil=hole_dil, sigma_d=eff_sigma_d,
+        stratified_bg=bool(strat), mean_crack_pct_gt03=round(float((ys_arr > 76).mean() * 100.0), 3),
+        mean_crack_pct_gt05=round(float((ys_arr > 127).mean() * 100.0), 3),
+    ))
     return str(out_fp)
 
 
@@ -284,16 +322,18 @@ def pixelwise_nnpu_loss(
     roi: torch.Tensor,
     pi_p: float = 0.015,
     beta: float = 0.0,
+    exact_prior_weight: bool = False,
 ) -> torch.Tensor:
-    """Pure pixelwise Non-Negative PU Risk Estimator (Kiryo et al., NeurIPS 2017) with zero unvetoed Dice.
+    """Pixelwise Non-Negative PU Risk Estimator (Kiryo et al., NeurIPS 2017) with zero unvetoed Dice.
 
     Pixels with y_soft > 0.25 are known positives (P); pixels with y_soft <= 0.02 inside ROI are
     unlabeled (U) containing unknown real-crack prior pi_p. Using logistic loss l(z,+1)=softplus(-z),
     l(z,-1)=softplus(+z):
         R_hat_neg = R_u^- - pi_p * R_p^-
-        If R_hat_neg >= beta: minimize pi_p * R_p^+ + R_hat_neg (with class-balanced positive scale)
+        If R_hat_neg >= beta:
+          exact_prior_weight=True  -> exact Kiryo et al. unbiased risk: pi_p * R_p^+ + R_hat_neg
+          exact_prior_weight=False -> class-reweighted variant:          0.5 * R_p^+ + R_hat_neg
         Else: take gradient step minimizing -R_hat_neg (Kiryo et al. Algorithm 1).
-    No unvetoed Soft-Dice is applied on U, preserving strict PU risk estimation without hard-negative poisoning.
     """
     pos_m = (y_soft > 0.25).float() * roi
     unl_m = (y_soft <= 0.02).float() * roi
@@ -311,8 +351,20 @@ def pixelwise_nnpu_loss(
     if neg_risk.item() < beta:
         # Kiryo et al. Algorithm 1 gradient-ascent step when empirical negative risk underflows
         return -neg_risk
-    # Balance positive/negative scales so sparse crack positives (~1.5% prior) receive informative gradients
-    return 0.5 * r_p_pos + neg_risk
+    pos_w = float(pi_p) if exact_prior_weight else 0.5
+    return pos_w * r_p_pos + neg_risk
+
+
+def best_threshold_grid(P: torch.Tensor, Y: torch.Tensor, grid_vals: np.ndarray) -> float:
+    """Validation threshold search over an arbitrary candidate threshold grid."""
+    Yf = Y.float()
+    best_t, best_d = 0.5, -1.0
+    for t in grid_vals:
+        pred = (P >= float(t)).float()
+        d = 2.0 * (pred * Yf).sum().item() / max((pred.sum() + Yf.sum()).item(), 1.0)
+        if d > best_d:
+            best_d, best_t = d, float(t)
+    return best_t
 
 
 # ===================================================================== 5. Fourier-Morphology Spectral Blending (FMU)
@@ -581,7 +633,7 @@ def train_and_eval_v2(
     set_seed(seed)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     net = build_net(model, encoder, cfg).to(dev)
-    teacher = copy.deepcopy(net).eval() if kind in ("dacs_ce", "fmu") else None
+    teacher = copy.deepcopy(net).eval() if kind in ("dacs_ce", "dacs_ce_wide", "fmu", "fmu_srcpool") else None
     if teacher is not None:
         for p in teacher.parameters():
             p.requires_grad_(False)
@@ -638,7 +690,7 @@ def train_and_eval_v2(
                     lg = net((xb - mean_d) / std_d).float()
                 loss = masked_bce_dice_loss(lg, yw[:, 0:1].clamp(0, 1), yw[:, 1:2].clamp(0, 1))
 
-            elif kind == "nnpu":
+            elif kind in ("nnpu", "nnpu_exact"):
                 sx, sy, sscale = src_pool
                 tx, ty, troi = tgt_pool
                 nr, ns, nt = 8, 4, 4
@@ -656,10 +708,13 @@ def train_and_eval_v2(
                     lg_s = net((xs - mean_d) / std_d).float()
                     lg_t = net((xt - mean_d) / std_d).float()
                 loss_s = masked_bce_dice_loss(lg_s, ys.clamp(0, 1), torch.ones_like(ys))
-                loss_t = pixelwise_nnpu_loss(lg_t, yr[:, 0:1].clamp(0, 1), yr[:, 1:2].clamp(0, 1), pi_p=pi_p)
+                loss_t = pixelwise_nnpu_loss(
+                    lg_t, yr[:, 0:1].clamp(0, 1), yr[:, 1:2].clamp(0, 1),
+                    pi_p=pi_p, exact_prior_weight=(kind == "nnpu_exact"),
+                )
                 loss = loss_s + 0.5 * loss_t
 
-            elif kind == "dacs_ce":
+            elif kind in ("dacs_ce", "dacs_ce_wide"):
                 sx, sy, sscale = src_pool
                 tgt_x, tgt_roi = tgt_raw
                 n_syn = int(round(b / 3.0))
@@ -686,12 +741,20 @@ def train_and_eval_v2(
                 ) * yw[:, 1:2].clamp(0, 1)).mean()
                 loss = loss_s + loss_m
 
-            elif kind == "fmu":
+            elif kind in ("fmu", "fmu_srcpool"):
                 tgt_x, tgt_roi = tgt_raw
-                ri = torch.randint(0, len(rx), (b,))
+                if kind == "fmu_srcpool":
+                    sx, sy, sscale = src_pool
+                    n_syn = int(round(b / 3.0))
+                    ri = torch.randint(0, len(rx), (b - n_syn,))
+                    si = torch.randint(0, len(sx), (n_syn,))
+                    xs = torch.cat([rx[ri].float(), sx[si].float()]).to(dev).permute(0, 3, 1, 2) / 255.0
+                    ys = torch.cat([ry[ri].float(), sy[si].float() / sscale]).to(dev)[:, None].clamp(0, 1)
+                else:
+                    ri = torch.randint(0, len(rx), (b,))
+                    xs = rx[ri].float().to(dev).permute(0, 3, 1, 2) / 255.0
+                    ys = ry[ri].float().to(dev)[:, None].clamp(0, 1)
                 ti = torch.randint(0, len(tgt_x), (b,))
-                xs = rx[ri].float().to(dev).permute(0, 3, 1, 2) / 255.0
-                ys = ry[ri].float().to(dev)[:, None].clamp(0, 1)
                 xt = tgt_x[ti].float().to(dev).permute(0, 3, 1, 2) / 255.0
                 rt = tgt_roi[ti].float().to(dev)[:, None]
                 xs_fda = fda_amplitude_blend(xs[:b // 2], xt[:b // 2], beta=0.05)
@@ -729,7 +792,7 @@ def train_and_eval_v2(
                 Ym = vy * (val_roi > 0).to(vy.dtype)
             else:
                 Pm, Ym = P, vy
-            thr = best_threshold(Pm, Ym)
+            thr = best_threshold_grid(Pm, Ym, WIDE_THR_GRID) if kind == "dacs_ce_wide" else best_threshold(Pm, Ym)
             vd = scores(Pm, Ym, thr, ap=False, tol=0)["dice"]
             if vd > best_vd:
                 best_vd, best_thr = vd, thr
@@ -764,9 +827,10 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: 
     pdir = root / "pools"
     pdir.mkdir(parents=True, exist_ok=True)
     need_proc = ("explore_proc_dark" in arms) or ("explore_proc_dark_unvetoed" in arms)
+    need_proc_thick = "explore_proc_dark_thick" in arms
     need_pois = "explore_poisson_cutpaste" in arms
     need_cal = "explore_core_calibrated" in arms
-    if not (need_proc or need_pois or need_cal):
+    if not (need_proc or need_proc_thick or need_pois or need_cal):
         return
 
     proc_tasks, pois_tasks = [], []
@@ -776,13 +840,23 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: 
         rdir.mkdir(parents=True, exist_ok=True)
 
         # Pure non-neural source pools (0 B neural synthesis anywhere for proc_dark & poisson_cutpaste!)
-        if need_proc or need_pois:
+        bg_groups = None
+        if need_proc or need_proc_thick or need_pois:
             bg_df = read_manifest_csv(gdir / "bg.csv")
             src_bgs = np.stack([read_square_256(p) for p in bg_df["filepath"]])
+            if "domain" in bg_df.columns:
+                bg_groups = (bg_df["domain"].astype(str).str.lower() == "ccic").to_numpy().astype(np.int32)
+            else:
+                bg_groups = bg_df["filepath"].astype(str).str.lower().str.contains("ccic").to_numpy().astype(np.int32)
         if need_proc and not (rdir / "source_proc_dark.npz").exists():
             proc_tasks.append((
                 str(gdir / "masks.npy"), src_bgs, None, str(rdir / "source_proc_dark.npz"),
                 500, 7050 + 100 * rep + n, 0.24, 4, 4.0,
+            ))
+        if need_proc_thick and not (rdir / "source_proc_dark_thick.npz").exists():
+            proc_tasks.append((
+                str(gdir / "masks.npy"), src_bgs, None, str(rdir / "source_proc_dark_thick.npz"),
+                500, 7350 + 100 * rep + n, 0.24, 4, 4.0, (2.0, 5.5), bg_groups,
             ))
         rx_np = ry_np = None
         if need_pois:
@@ -804,6 +878,11 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: 
                 proc_tasks.append((
                     str(gdir / "masks.npy"), bgs, psrc, str(rdir / f"{tgt}_proc_dark.npz"),
                     500, 7100 + 100 * rep + n, tv, dp, 4.0,
+                ))
+            if need_proc_thick and not (rdir / f"{tgt}_proc_dark_thick.npz").exists():
+                proc_tasks.append((
+                    str(gdir / "masks.npy"), bgs, psrc, str(rdir / f"{tgt}_proc_dark_thick.npz"),
+                    500, 7400 + 100 * rep + n, tv, dp, 4.0, (2.0, 5.5), None,
                 ))
             if need_pois and not (rdir / f"{tgt}_poisson_cutpaste.npz").exists():
                 pois_tasks.append((
@@ -857,16 +936,24 @@ def build_jobs(fz: dict, reps: list[int], seeds: list[int], oracle_seeds: list[i
                     for tgt in targets:
                         if arm in ("explore_proc_dark", "explore_proc_dark_unvetoed"):
                             k, sp = "vm_pool", "proc_dark_src"
+                        elif arm == "explore_proc_dark_thick":
+                            k, sp = "vm_pool", "proc_dark_thick_src"
                         elif arm == "explore_poisson_cutpaste":
                             k, sp = "vm_pool", "poisson_src"
                         elif arm == "explore_core_calibrated":
                             k, sp = "vm_pool", "core_edge"
                         elif arm == "explore_nnpu":
                             k, sp = "nnpu", "core_edge"
+                        elif arm == "explore_nnpu_exact":
+                            k, sp = "nnpu_exact", "core_edge"
                         elif arm == "explore_dacs_ce":
                             k, sp = "dacs_ce", "core_edge"
+                        elif arm == "explore_dacs_ce_wide":
+                            k, sp = "dacs_ce_wide", "core_edge"
                         elif arm == "explore_fmu":
                             k, sp = "fmu", None
+                        elif arm == "explore_fmu_srcpool":
+                            k, sp = "fmu_srcpool", "core_edge"
                         elif arm == "tiled_vm_core":
                             k, sp = "vm_pool", "core_edge"
                         elif arm == "tiled_vm_iad":
@@ -917,6 +1004,9 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
             if pool_name == "proc_dark_src":
                 z = np.load(root / "pools" / f"rep{rep}_N{n}" / "source_proc_dark.npz")
                 sp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_soft"]), 255.0)
+            elif pool_name == "proc_dark_thick_src":
+                z = np.load(root / "pools" / f"rep{rep}_N{n}" / "source_proc_dark_thick.npz")
+                sp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_soft"]), 255.0)
             elif pool_name == "poisson_src":
                 z = np.load(root / "pools" / f"rep{rep}_N{n}" / "source_poisson.npz")
                 sp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_soft"]), 255.0)
@@ -965,6 +1055,9 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
             z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_proc_dark.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]),
                   torch.from_numpy(np.full_like(z["w_pure"], 255)))
+        elif arm == "explore_proc_dark_thick":
+            z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_proc_dark_thick.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
         elif arm == "explore_poisson_cutpaste":
             z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_poisson_cutpaste.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
@@ -980,7 +1073,7 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
         elif arm == "tiled_vm_cutpaste":
             z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_vm_cutpaste.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
-        elif arm == "explore_nnpu":
+        elif arm in ("explore_nnpu", "explore_nnpu_exact"):
             # Unvetoed CoRe-Edge target pool is stored in {t}_vm_core_edge.npz with all-active weights (255),
             # matching paper/vm_uda_eval.py:438-441; nnPU replaces the veto mask with PU risk estimation.
             z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_vm_core_edge.npz")
@@ -988,7 +1081,7 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
                   torch.from_numpy(np.full_like(z["w_pure"], 255)))
             zb = np.load(vroot / "veto_bgs" / f"rep{rep}" / f"veto_v2_bgs_{t}.npz")
             pi_p = float(np.clip(zb["p_src"].astype(np.float32).mean() * 0.15, 0.005, 0.05))
-        elif arm in ("explore_dacs_ce", "explore_fmu"):
+        elif arm in ("explore_dacs_ce", "explore_dacs_ce_wide", "explore_fmu", "explore_fmu_srcpool"):
             z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_pseudo.npz")
             traw = (torch.from_numpy(z["imgs"]), torch.from_numpy((z["w_pure"] > 127).astype(np.uint8)))
 
@@ -1005,9 +1098,14 @@ def stage_run(cfg: dict, preset: str, workers: int, reps_arg: str | None = None,
     n_reps_all = int(fz["grid"]["replicates"])
     all_seeds = [int(s) for s in fz["grid"]["seeds"]]
 
-    reps = [int(x) for x in reps_arg.split(",")] if reps_arg else list(range(5 if preset == "fast" else n_reps_all))
-    seeds = [int(x) for x in seeds_arg.split(",")] if seeds_arg else (all_seeds[:3] if preset == "fast" else all_seeds)
-    arms = [x.strip() for x in arms_arg.split(",")] if arms_arg else list(ALL_ARMS)
+    reps = [int(x) for x in reps_arg.split(",")] if reps_arg else list(range(5 if preset in ("fast", "fixes") else n_reps_all))
+    seeds = [int(x) for x in seeds_arg.split(",")] if seeds_arg else (all_seeds[:3] if preset in ("fast", "fixes") else all_seeds)
+    if arms_arg:
+        arms = [x.strip() for x in arms_arg.split(",")]
+    elif preset == "fixes":
+        arms = list(REVIEWER_FIX_ARMS)
+    else:
+        arms = list(ALL_ARMS)
 
     stage_prepare(cfg, reps, n, fz["targets"], arms, workers=workers)
     jobs = build_jobs(fz, reps, seeds, all_seeds, arms, n)
@@ -1080,6 +1178,27 @@ def _paired_summary(df: pd.DataFrame, a: str, b: str, target: str, model: str, m
     )
 
 
+def _audit_native_gt(cfg: dict, targets: list[str], out_fp: Path) -> dict:
+    """Audit exact native-resolution ground-truth crack pixel percentage on sealed benchmarks."""
+    audit = {}
+    for t in targets:
+        try:
+            _, y_t, roi_t = load_native_test_set(cfg, t)
+            y_np = (y_t.numpy() > 0)
+            r_np = (roi_t.numpy() > 0)
+            full_pct = float(y_np.mean() * 100.0)
+            roi_pct = float((y_np & r_np).sum() / max(int(r_np.sum()), 1) * 100.0)
+            audit[t] = dict(
+                n_test=int(len(y_np)), native_res=f"{y_np.shape[1]}x{y_np.shape[2]}",
+                crack_pct_full=round(full_pct, 4), crack_pct_in_roi=round(roi_pct, 4),
+                roi_frac=round(float(r_np.mean()), 4),
+            )
+        except Exception as exc:
+            audit[t] = dict(error=str(exc))
+    write_json(out_fp, audit)
+    return audit
+
+
 def stage_report(cfg: dict):
     fz = load_freeze()
     targets = fz["targets"]
@@ -1089,11 +1208,26 @@ def stage_report(cfg: dict):
     df_256 = _load_explore2_long(root, targets, tiled=False)
     df_til = _load_explore2_long(root, targets, tiled=True)
     df_all256 = pd.concat([df_conf, df_256], ignore_index=True)
+    native_audit = _audit_native_gt(cfg, targets, root / "native_gt_audit.json")
 
     lines = [
         "# POST-FREEZE EXPLORATORY v2: Reviewer-Proofing Ablations & Native-Scale Tiled Evaluation",
         "",
         "Strictly post-freeze; same sealed adapt/test halves, replicates, seeds, backbones, and scorer.",
+        "",
+        "## 0. Native-Resolution Sealed Test Ground-Truth Audit",
+        "",
+        "| target | n_test | native_res | crack_pct_full | crack_pct_in_roi | roi_frac |",
+        "|---|---|---|---|---|---|",
+    ]
+    for t, info in native_audit.items():
+        if "error" not in info:
+            lines.append(
+                f"| {t} | {info['n_test']} | {info['native_res']} | "
+                f"{info['crack_pct_full']:.3f}% | {info['crack_pct_in_roi']:.3f}% | {info['roi_frac']:.4f} |"
+            )
+
+    lines += [
         "",
         "## 1. Standard 256 px Summary Means (Per-Target)",
         "",
@@ -1108,17 +1242,45 @@ def stage_report(cfg: dict):
                 f"{apf:.4f} | {g['ods_f1_tol2'].mean():.4f} | {len(g)} |"
             )
 
+    cmp_rows, cmp_til_rows = [], []
+    b_arms_all = [
+        "tiled_source_core", "tiled_vm_cutpaste", "tiled_vm_iad",
+        "explore_proc_dark", "explore_proc_dark_unvetoed", "explore_proc_dark_thick",
+        "explore_poisson_cutpaste", "explore_nnpu", "explore_nnpu_exact",
+        "explore_dacs_ce", "explore_dacs_ce_wide", "explore_fmu", "explore_fmu_srcpool",
+        "explore_core_calibrated",
+    ]
+
     lines += [
         "",
-        "## 2. Standard 256 px Paired Comparisons vs. Frozen `target_vm_core_edge` (Pooled)",
+        "## 2a. Standard 256 px Paired Comparisons vs. Retrained `tiled_vm_core` (Exact Table VII Match, Pooled)",
         "",
         "| A | B | model | metric | R | delta | 95% CI | p | wins (reps) |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
-    cmp_rows = []
-    for b_arm in ["explore_proc_dark", "explore_poisson_cutpaste", "explore_nnpu",
-                  "explore_dacs_ce", "explore_fmu", "explore_core_calibrated"]:
-        if df_all256.empty or b_arm not in set(df_all256["arm"]):
+    if not df_256.empty and "tiled_vm_core" in set(df_256["arm"]):
+        for b_arm in b_arms_all:
+            if b_arm not in set(df_256["arm"]):
+                continue
+            for mod in ["both", "mobilenetv3_unet", "resnet18_unet"]:
+                for met in ["f1_tol2", "ap_tol2", "ods_f1_tol2"]:
+                    r = _paired_summary(df_256, "tiled_vm_core", b_arm, "pooled", mod, met, targets=targets)
+                    if r:
+                        cmp_rows.append(r)
+                        lines.append(
+                            f"| {r['A']} | {r['B']} | {r['model']} | {r['metric']} | {r['n_reps']} | "
+                            f"{r['delta']:+.4f} | [{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |"
+                        )
+
+    lines += [
+        "",
+        "## 2b. Standard 256 px Paired Comparisons vs. Frozen `target_vm_core_edge` (Pooled)",
+        "",
+        "| A | B | model | metric | R | delta | 95% CI | p | wins (reps) |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for b_arm in b_arms_all:
+        if df_all256.empty or b_arm not in set(df_all256["arm"]) or "target_vm_core_edge" not in set(df_all256["arm"]):
             continue
         for mod in ["both", "mobilenetv3_unet", "resnet18_unet"]:
             for met in ["f1_tol2", "ap_tol2", "ods_f1_tol2"]:
@@ -1132,7 +1294,7 @@ def stage_report(cfg: dict):
 
     lines += [
         "",
-        "## 3. Native-Scale Sliding-Window Tiled Evaluation (512x512 CRKWH100/CrackLS315; 1024x1024 Stone331; native d=2 px)",
+        "## 3. Native-Scale Non-Overlapping Grid Tiled Evaluation (512x512 CRKWH100/CrackLS315; 1024x1024 Stone331; native d=2 px)",
         "",
         "| arm | model | target | Tiled F1@tol2 | Tiled AP@tol2 | Tiled AP_full | Tiled ODS-F1 | n_runs |",
         "|---|---|---|---|---|---|---|---|",
@@ -1153,15 +1315,14 @@ def stage_report(cfg: dict):
         "|---|---|---|---|---|---|---|---|---|",
     ]
     if not df_til.empty and "tiled_vm_core" in set(df_til["arm"]):
-        for b_arm in ["tiled_source_core", "tiled_vm_cutpaste", "tiled_vm_iad",
-                      "explore_proc_dark", "explore_proc_dark_unvetoed", "explore_poisson_cutpaste",
-                      "explore_nnpu", "explore_dacs_ce", "explore_fmu", "explore_core_calibrated"]:
+        for b_arm in b_arms_all:
             if b_arm not in set(df_til["arm"]):
                 continue
             for mod in ["both", "mobilenetv3_unet", "resnet18_unet"]:
                 for met in ["f1_tol2", "ap_tol2", "ods_f1_tol2"]:
                     r = _paired_summary(df_til, "tiled_vm_core", b_arm, "pooled", mod, met, targets=targets)
                     if r:
+                        cmp_til_rows.append(r)
                         lines.append(
                             f"| {r['A']} | {r['B']} | {r['model']} | {r['metric']} | {r['n_reps']} | "
                             f"{r['delta']:+.4f} | [{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |"
@@ -1169,30 +1330,41 @@ def stage_report(cfg: dict):
 
     lines += [
         "",
-        "## 5. Causal Veto Ablation & Comparisons for 0-Byte `explore_proc_dark` (Pooled)",
+        "## 5. Causal Veto & Width-Prior Ablations for 0-Byte `Proc-Dark` (Pooled)",
         "",
         "| scale | A | B | model | metric | R | delta | 95% CI | p | wins (reps) |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for sc_name, df_sc, b_list in [
-        ("256px", df_all256, ["explore_proc_dark_unvetoed", "tiled_source_core", "target_vm_core_edge"]),
-        ("tiled", df_til, ["explore_proc_dark_unvetoed", "tiled_source_core", "tiled_vm_core", "tiled_vm_iad"]),
-    ]:
-        if df_sc.empty or "explore_proc_dark" not in set(df_sc["arm"]):
+    proc_pairs = [
+        ("explore_proc_dark", ["explore_proc_dark_unvetoed", "explore_proc_dark_thick",
+                               "tiled_source_core", "tiled_vm_core", "tiled_vm_iad"]),
+        ("explore_proc_dark_thick", ["tiled_source_core", "tiled_vm_core", "tiled_vm_iad",
+                                     "tiled_vm_cutpaste", "explore_poisson_cutpaste"]),
+    ]
+    for sc_name, df_sc in [("256px", df_256), ("tiled", df_til)]:
+        if df_sc.empty:
             continue
-        for b_arm in b_list:
-            if b_arm not in set(df_sc["arm"]):
+        arms_sc = set(df_sc["arm"])
+        for a_arm, b_list in proc_pairs:
+            if a_arm not in arms_sc:
                 continue
-            for mod in ["both", "mobilenetv3_unet", "resnet18_unet"]:
-                for met in ["f1_tol2", "ap_tol2", "ods_f1_tol2"]:
-                    r = _paired_summary(df_sc, "explore_proc_dark", b_arm, "pooled", mod, met, targets=targets)
-                    if r:
-                        lines.append(
-                            f"| {sc_name} | {r['A']} | {r['B']} | {r['model']} | {r['metric']} | {r['n_reps']} | "
-                            f"{r['delta']:+.4f} | [{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |"
-                        )
+            for b_arm in b_list:
+                if b_arm not in arms_sc:
+                    continue
+                for mod in ["both", "mobilenetv3_unet", "resnet18_unet"]:
+                    for met in ["f1_tol2", "ap_tol2", "ods_f1_tol2"]:
+                        r = _paired_summary(df_sc, a_arm, b_arm, "pooled", mod, met, targets=targets)
+                        if r:
+                            if sc_name == "tiled":
+                                cmp_til_rows.append(r)
+                            else:
+                                cmp_rows.append(r)
+                            lines.append(
+                                f"| {sc_name} | {r['A']} | {r['B']} | {r['model']} | {r['metric']} | {r['n_reps']} | "
+                                f"{r['delta']:+.4f} | [{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |"
+                            )
 
-    # Section 6: In-domain CRACK500 retention & pure-CE DACS confidence audit
+    # Section 6: In-domain CRACK500 retention, pure-CE DACS confidence audit & unified Table VII export (with rep SDs)
     aux_rows = []
     for fp in sorted((root / "results").rglob("*.json")):
         d = read_json(fp)
@@ -1200,31 +1372,80 @@ def stage_report(cfg: dict):
         c5 = d.get("test", {}).get("crack500_test", {}).get("dice")
         dq = d.get("extra", {}).get("dacs_ce_q", {})
         aux_rows.append(dict(
-            arm=m.get("arm"), model=m.get("model"), c5_dice=c5,
+            arm=m.get("arm"), model=m.get("model"), rep=int(m.get("rep", -1)), seed=int(m.get("seed", 0)),
+            c5_dice=c5, thr=d.get("thr"),
             dacs_q=dq.get("mean_q"), dacs_q_early=dq.get("q_early"), dacs_q_late=dq.get("q_late"),
         ))
-    if aux_rows:
-        df_aux = pd.DataFrame(aux_rows)
+    df_aux = pd.DataFrame(aux_rows) if aux_rows else pd.DataFrame()
+    if not df_aux.empty:
         lines += [
             "",
-            "## 6. In-Domain Retention (`crack500_test.dice`) & `explore_dacs_ce` Confidence Audit",
+            "## 6. In-Domain Retention (`crack500_test.dice`), Threshold & `dacs_ce` Confidence Audit",
             "",
-            "| arm | model | crack500_test.dice | dacs_ce mean_q | q_early | q_late | n_files |",
-            "|---|---|---|---|---|---|---|",
+            "| arm | model | crack500_test.dice | mean_thr | dacs_ce mean_q | q_early | q_late | n_files |",
+            "|---|---|---|---|---|---|---|---|",
         ]
         for (arm, mod), g in df_aux.groupby(["arm", "model"]):
             c5m = f"{g['c5_dice'].mean():.4f}" if g["c5_dice"].notna().any() else "-"
+            thm = f"{g['thr'].mean():.3f}" if g["thr"].notna().any() else "-"
             qm = f"{g['dacs_q'].mean():.4f}" if g["dacs_q"].notna().any() else "-"
             qe = f"{g['dacs_q_early'].mean():.4f}" if g["dacs_q_early"].notna().any() else "-"
             ql = f"{g['dacs_q_late'].mean():.4f}" if g["dacs_q_late"].notna().any() else "-"
-            lines.append(f"| {arm} | {mod} | {c5m} | {qm} | {qe} | {ql} | {len(g)} |")
+            lines.append(f"| {arm} | {mod} | {c5m} | {thm} | {qm} | {qe} | {ql} | {len(g)} |")
+
+    # Section 7: Unified Table VII summary CSV + Markdown (pooled means + replicate-level SDs)
+    tab7_rows = []
+    if not df_256.empty and not df_til.empty:
+        def _pooled_rep_stats(df_in: pd.DataFrame, arm: str, met: str, mod: str = "both") -> tuple[float, float]:
+            sub = per_run_pooled(df_in[df_in["arm"] == arm], targets, met).dropna(subset=[met])
+            if mod != "both":
+                sub = sub[sub["model"] == mod]
+            if sub.empty:
+                return float("nan"), float("nan")
+            rm = sub.groupby("rep")[met].mean()
+            return float(rm.mean()), (float(rm.std(ddof=1)) if len(rm) > 1 else 0.0)
+
+        lines += [
+            "",
+            "## 7. Unified Table VII Summary (Pooled Means ± Rep SD Across All explore_v2 Arms)",
+            "",
+            "| arm | 256 F1 | 256 AP | 256 ODS | Tiled F1 (±SD) | Tiled AP (±SD) | Tiled ODS | Tiled MobV3 F1 | Tiled Res18 F1 | C5 MobV3 | C5 Res18 |",
+            "|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for arm in sorted(set(df_til["arm"])):
+            f256, f256_sd = _pooled_rep_stats(df_256, arm, "f1_tol2")
+            a256, a256_sd = _pooled_rep_stats(df_256, arm, "ap_tol2")
+            o256, _ = _pooled_rep_stats(df_256, arm, "ods_f1_tol2")
+            ft, ft_sd = _pooled_rep_stats(df_til, arm, "f1_tol2")
+            at, at_sd = _pooled_rep_stats(df_til, arm, "ap_tol2")
+            ot, ot_sd = _pooled_rep_stats(df_til, arm, "ods_f1_tol2")
+            ft_m, ft_m_sd = _pooled_rep_stats(df_til, arm, "f1_tol2", "mobilenetv3_unet")
+            ft_r, ft_r_sd = _pooled_rep_stats(df_til, arm, "f1_tol2", "resnet18_unet")
+            c5_m = float(df_aux[(df_aux.arm == arm) & (df_aux.model == "mobilenetv3_unet")]["c5_dice"].mean()) if not df_aux.empty else float("nan")
+            c5_r = float(df_aux[(df_aux.arm == arm) & (df_aux.model == "resnet18_unet")]["c5_dice"].mean()) if not df_aux.empty else float("nan")
+            tab7_rows.append(dict(
+                arm=arm, f1_256=f256, f1_256_sd=f256_sd, ap_256=a256, ap_256_sd=a256_sd, ods_256=o256,
+                f1_tiled=ft, f1_tiled_sd=ft_sd, ap_tiled=at, ap_tiled_sd=at_sd, ods_tiled=ot, ods_tiled_sd=ot_sd,
+                f1_tiled_mobv3=ft_m, f1_tiled_mobv3_sd=ft_m_sd, f1_tiled_res18=ft_r, f1_tiled_res18_sd=ft_r_sd,
+                c5_mobv3=c5_m, c5_res18=c5_r,
+            ))
+            lines.append(
+                f"| {arm} | {f256:.4f} | {a256:.4f} | {o256:.4f} | {ft:.4f} ± {ft_sd:.4f} | "
+                f"{at:.4f} ± {at_sd:.4f} | {ot:.4f} | {ft_m:.4f} | {ft_r:.4f} | {c5_m:.4f} | {c5_r:.4f} |"
+            )
 
     rep_fp = root / "report_explore_v2.md"
     rep_fp.write_text("\n".join(lines) + "\n")
     if cmp_rows:
         pd.DataFrame(cmp_rows).to_csv(root / "comparisons_256.csv", index=False)
+    if cmp_til_rows:
+        pd.DataFrame(cmp_til_rows).to_csv(root / "comparisons_tiled.csv", index=False)
+    if not df_256.empty:
+        df_256.to_csv(root / "results_256.csv", index=False)
     if not df_til.empty:
         df_til.to_csv(root / "results_tiled.csv", index=False)
+    if tab7_rows:
+        pd.DataFrame(tab7_rows).to_csv(root / "tab_explore_v2.csv", index=False)
     log(f"[explore_v2] wrote {rep_fp}")
 
 
@@ -1233,10 +1454,10 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     pr = sub.add_parser("run")
     pr.add_argument("--config", required=True)
-    pr.add_argument("--preset", choices=["fast", "full"], default="fast")
+    pr.add_argument("--preset", choices=["fast", "full", "fixes"], default="fast")
     pr.add_argument("--workers", type=int, default=6)
-    pr.add_argument("--reps", default=None, help="Comma-separated rep indices (default: 0..4 fast, 0..11 full)")
-    pr.add_argument("--seeds", default=None, help="Comma-separated seeds (default: 0,1,2 fast, all 5 full)")
+    pr.add_argument("--reps", default=None, help="Comma-separated rep indices (default: 0..4 fast/fixes, 0..11 full)")
+    pr.add_argument("--seeds", default=None, help="Comma-separated seeds (default: 0,1,2 fast/fixes, all 5 full)")
     pr.add_argument("--arms", default=None, help="Comma-separated arm names")
 
     pw = sub.add_parser("worker")
