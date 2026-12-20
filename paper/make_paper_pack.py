@@ -180,7 +180,7 @@ def make_fig1_quality_vs_utility(dev_dir: Path, fig_dir: Path, rep_dir: Path | N
         ax.grid(True)
         p_txt = f"p = {r.pvalue:.1e}" if r.pvalue < 0.001 else f"p = {r.pvalue:.3f}"
         box_c = "#E8F5E9" if r.statistic > 0.15 else ("#FFEBEE" if r.statistic < -0.15 else "#F5F5F5")
-        ax.text(0.04, 0.94, f"Spearman $\\rho$ = {r.statistic:+.3f}\n{p_txt} (n={len(sub)} pools)",
+        ax.text(0.04, 0.94, f"Spearman $r_s$ = {r.statistic:+.3f}\n{p_txt} (n={len(sub)} pools)",
                 transform=ax.transAxes, va="top", ha="left", fontsize=8,
                 bbox=dict(boxstyle="round,pad=0.3", fc=box_c, ec="#BBBBBB", lw=0.7))
 
@@ -467,11 +467,11 @@ def make_fig3_veto_and_contamination(dev_dir: Path, conf_dir: Path, fig_dir: Pat
     if rows_vis:
         fig, axes = plt.subplots(len(rows_vis), 5, figsize=(10.2, 2.05 * len(rows_vis)))
         titles = [
-            "1. Unlabelled Target Patch",
+            "1. Unlabeled Target Patch",
             "2. Source Scorer $P_{\\mathrm{src}}$",
             "3. Calibrated Veto Shield",
             "4. VM-UDA Synthetic Render",
-            "5. Supervision $(Y_{\\mathrm{CF}}, W)$",
+            "5. Supervision $(Y_{\\mathrm{CF}}, \\Omega)$",
         ]
         for r_idx, (lab, bg, pm, vm, syn, ycf, w_veto) in enumerate(rows_vis):
             # Panel 3: red tint over vetoed pixels on raw target patch
@@ -497,7 +497,7 @@ def make_fig3_veto_and_contamination(dev_dir: Path, conf_dir: Path, fig_dir: Pat
                     ax.set_title(titles[c_idx], fontsize=8.5, pad=4)
                 if c_idx == 0:
                     ax.set_ylabel(lab, fontsize=8, fontweight="bold")
-        fig.suptitle("Veto-Masked Supervision: Red = Zero-Gradient Shield ($W=0$), Green = Counterfactual Positive ($Y_{\\mathrm{CF}}$)",
+        fig.suptitle("Veto-Masked Supervision: Red = Zero-Gradient Shield ($\\Omega=0$), Green = Counterfactual Positive ($Y_{\\mathrm{CF}}$)",
                      fontsize=10, fontweight="bold", y=1.01)
         fig.tight_layout(w_pad=0.25, h_pad=0.25)
         _save_fig(fig, fig_dir, "fig3a_veto_mechanism_visuals")
@@ -547,7 +547,7 @@ def make_fig3_veto_and_contamination(dev_dir: Path, conf_dir: Path, fig_dir: Pat
     ddf = pd.DataFrame(dose_rows)
 
     fig, axes = plt.subplots(1, 2, figsize=(9.8, 3.7), sharey=True)
-    for ax, mod, mtitle in zip(axes, ["mobilenetv3_unet", "resnet18_unet"], ["MobileNetV3-UNet", "ResNet18-UNet"]):
+    for ax, mod, mtitle in zip(axes, ["mobilenetv3_unet", "resnet18_unet"], ["MobileNetV3-Small-UNet", "ResNet18-UNet"]):
         sub = ddf[ddf.model == mod]
         for sp_tag, color, marker, sz in [("Dev (R=5)", PAL["blue"], "o", 55),
                                           ("Sealed (R=12)", PAL["vermilion"], "*", 110)]:
@@ -560,14 +560,14 @@ def make_fig3_veto_and_contamination(dev_dir: Path, conf_dir: Path, fig_dir: Pat
                         label=sp_tag, zorder=4)
             for row in s.itertuples():
                 offsets = {
-                    "stone331": (0.0, 0.045, "center"),
-                    "gaps384": (2.5, -0.045, "left"),
-                    "crackls315": (0.0, 0.045, "center"),
-                    "deepcrack": (-3.0, -0.042, "right"),
-                    "ael": (0.0, 0.088, "center"),
-                    "cracktree200": (3.5, -0.030, "left"),
-                    "crkwh100": (3.5, 0.028, "left"),
-                    "cfd": (-4.5, 0.0, "right"),
+                    "stone331": (0.0, 0.055, "center"),
+                    "gaps384": (-2.0, -0.055, "left"),
+                    "crackls315": (0.0, 0.055, "center"),
+                    "deepcrack": (-4.5, -0.062, "right"),
+                    "ael": (0.0, 0.115, "center"),
+                    "cracktree200": (4.0, -0.042, "left"),
+                    "crkwh100": (4.0, 0.032, "left"),
+                    "cfd": (-5.0, 0.0, "right"),
                 }
                 dx, dy, ha = offsets.get(row.target, (2.5, 0.015, "left"))
                 ax.annotate(row.target.upper(), (row.contam_pct, row.delta),
@@ -635,7 +635,7 @@ def make_fig4_sealed_forest(conf_dir: Path, fig_dir: Path):
     # Right panel: Per-backbone Pooled Mechanism Ablations & Edge Arm
     abl_specs = [
         ("target_vm_core_edge", "target_vm_negonly", "VM-UDA vs. Neg-Only\n(Need Generated Positives)"),
-        ("target_vm_core_edge", "target_unvetoed", "VM-UDA vs. Unvetoed\n(Need Veto Mask W)"),
+        ("target_vm_core_edge", "target_unvetoed", "VM-UDA vs. Unvetoed\n(Need Veto Mask $\\Omega$)"),
         ("target_vm_core_edge", "target_vm_cutpaste", "VM-UDA vs. VM-CutPaste\n(Counterfactual > Paste)"),
         ("target_vm_core_edge", "source_core_edge_ccicenc", "VM-UDA vs. Source-Only\n(Net Transfer Gain)"),
         ("target_vm_core_edge", "target_pseudo_conf", "VM-UDA vs. Pseudo-Conf\n(vs. PU Self-Training)"),
@@ -645,7 +645,7 @@ def make_fig4_sealed_forest(conf_dir: Path, fig_dir: Path):
     ya = np.arange(len(abl_specs))[::-1]
     for idx, (a, b, lab) in enumerate(abl_specs):
         for mod, dy, col, mk, mlab in [
-            ("mobilenetv3_unet", 0.14, PAL["sky"], "s", "MobileNetV3-UNet"),
+            ("mobilenetv3_unet", 0.14, PAL["sky"], "s", "MobileNetV3-Small-UNet"),
             ("resnet18_unet", -0.14, PAL["vermilion"], "o", "ResNet18-UNet"),
         ]:
             hit = sp[(sp.a == a) & (sp.b == b) & (sp.model == mod)]
@@ -750,7 +750,7 @@ def make_fig5_sealed_per_target_dacs(conf_dir: Path, fig_dir: Path):
             if c_idx == 0:
                 ax.set_ylabel(ylab, fontsize=9)
             ax.set_xticks(x_mods)
-            ax.set_xticklabels(["MobileNetV3-UNet", "ResNet18-UNet"], fontsize=8.5)
+            ax.set_xticklabels(["MobileNetV3-Small-UNet", "ResNet18-UNet"], fontsize=8.5)
             ax.grid(True, axis="y")
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
@@ -835,7 +835,7 @@ def _collect_workstation_efficiency(dev_dir: Path) -> list[dict]:
         ),
         dict(
             name="Legacy 1-Step + TAESD",
-            short="Legacy RGB + TAESD (ImgNet)",
+            short="Legacy RGB + TAESD (ImgNet ref.)",
             engines="3 (Enc+UNet+TAESD)",
             params_m=3.668,
             fp16_mb=7.00,
@@ -899,14 +899,15 @@ def make_fig6_efficiency_pareto(dev_dir: Path, fig_dir: Path, nano_stageD_json: 
             tx, ty, ha = row["gpu_ms"] * 0.62, row["dice_n10"] + 0.0014, "right"
         else:
             tx, ty, ha = row["gpu_ms"] * 1.55, row["dice_n10"] + 0.0006, "left"
-        ax1.annotate(f"{row['short']}\n({row['gpu_ms']:.1f} ms, {row['fp16_mb']:.1f} MB)",
+        ms_str = f"{row['gpu_ms']:.1f}" if row["gpu_ms"] >= 100 else f"{row['gpu_ms']:.2f}"
+        ax1.annotate(f"{row['short']}\n({ms_str} ms, {row['fp16_mb']:.2f} MB)",
                      (row["gpu_ms"], row["dice_n10"]),
                      xytext=(tx, ty),
-                     fontsize=7.5, fontweight="bold" if "Ours" in row["short"] else "normal",
+                     fontsize=7.5, fontweight="bold" if ("IAD" in row["short"] or "CoRe" in row["short"]) else "normal",
                      color=row["color"], ha=ha, va="center")
     ax1.set_xscale("log")
     ax1.set_xlabel("Generation Latency on Workstation GPU (ms/img, log scale)")
-    ax1.set_ylabel("CRACK500 Test Dice (N = 10, MobileNetV3-UNet)")
+    ax1.set_ylabel("CRACK500 Test Dice (N = 10, MobileNetV3-Small-UNet)")
     ax1.set_title("A. Speed–Accuracy Pareto (N = 10 Scarcity)")
     ax1.set_xlim(1.0, 6000)
     if dvals:
@@ -946,13 +947,13 @@ def make_fig6_efficiency_pareto(dev_dir: Path, fig_dir: Path, nano_stageD_json: 
         ax2.set_xscale("log")
         ax2.set_yticks(ys)
         ax2.set_yticklabels([b[0] for b in nano_bars], fontsize=8)
-        ax2.set_xlabel("Physical Jetson Nano 4GB Latency (ms/img, MAXN FP16, log)")
-        ax2.set_title("B. Physical Jetson Nano 4GB (TensorRT 8.2.1)")
+        ax2.set_xlabel("Physical Jetson Nano 4GB Latency (ms/img, MAXN, log)")
+        ax2.set_title("B. Physical Jetson Nano 4GB (TensorRT 8.2.1 + ARM CPU)")
         ax2.set_xlim(1.0, max(b[1] for b in nano_bars) * 4.5)
         ax2.grid(True, axis="x", which="both")
-        ax2.text(0.98, 0.05, "SD v1.5 (2.03 GB FP16): OOM (>4 GB)", transform=ax2.transAxes,
-                 ha="right", va="bottom", fontsize=7.3, color=PAL["vermilion"], fontweight="bold",
-                 bbox=dict(boxstyle="round,pad=0.25", fc="#FFF3E0", ec=PAL["vermilion"], lw=0.7))
+        ax2.text(0.98, 0.96, "SD v1.5 (2.03 GB FP16): OOM (>4 GB)", transform=ax2.transAxes,
+                 ha="right", va="top", fontsize=7.2, color=PAL["vermilion"], fontweight="bold",
+                 bbox=dict(boxstyle="round,pad=0.22", fc="#FFF3E0", ec=PAL["vermilion"], lw=0.7))
     else:
         # Fallback: Energy per image comparison on RTX 5000
         ys = np.arange(len(eff))[::-1]
@@ -1517,6 +1518,8 @@ def build_paper_pack(
         conf_dir / "explore_v2" / "comparisons_256.csv",
         conf_dir / "explore_v2" / "comparisons_tiled.csv",
         conf_dir / "explore_v2" / "native_gt_audit.json",
+        conf_dir / "explore_v2" / "path2_deepcrack.csv",
+        conf_dir / "explore_v2" / "path2_bipartite.csv",
         conf_dir / "run1_masks" / "confirm" / "report_confirmatory.md",
     ]
     for fp in sorted((dev_dir / "ccic_pretrain").glob("*.json")) if (dev_dir / "ccic_pretrain").exists() else []:

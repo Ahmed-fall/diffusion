@@ -1015,6 +1015,44 @@ class TestExploreV2(unittest.TestCase):
             self.assertIn("explore_proc_dark", rep_txt)
             self.assertIn("tiled_source_core", rep_txt)
 
+    def test_bipartite_matching_and_path2_multiscale(self):
+        from paper.explore_v2 import (PATH2_ARMS, bipartite_boundary_counts, build_jobs,
+                                      procedural_darkening_sample)
+        # 1) Exact 1-to-1 bipartite matching blocks dotted-line & FP inflation
+        gt = np.zeros((128, 128), dtype=bool)
+        gt[14:114, 64] = True  # 100-px 1-px vertical crack
+
+        # Shifted by 1 px -> exact 100/100 match (F1 = 1.0)
+        p_shift = np.zeros_like(gt)
+        p_shift[14:114, 65] = True
+        tp, np_c, ng_c = bipartite_boundary_counts(p_shift, gt, tol=2)
+        self.assertEqual((tp, np_c, ng_c), (100, 100, 100))
+
+        # Sparse 1-in-5 dotted line (20 px) -> bipartite matches only 20 (F1 = 40/120 = 0.333), NOT 1.0!
+        p_dots = np.zeros_like(gt)
+        p_dots[14:114:5, 64] = True
+        tp_d, np_d, ng_d = bipartite_boundary_counts(p_dots, gt, tol=2)
+        self.assertEqual(tp_d, 20)
+        f1_d = 2.0 * tp_d / (np_d + ng_d)
+        self.assertAlmostEqual(f1_d, 1.0 / 3.0, places=3)
+
+        # 2) Log-uniform multi-scale Proc-Dark produces valid images & wider widths without 3.0 truncation
+        rng = np.random.default_rng(11)
+        bg = rng.integers(80, 180, size=(64, 64, 3), dtype=np.uint8)
+        thin = np.zeros((64, 64), dtype=np.float32)
+        thin[32, 10:54] = 1.0
+        hole = np.ones((64, 64), dtype=np.float32)
+        syn, soft = procedural_darkening_sample(bg, thin, hole, rng, width_range=(0.75, 5.5), log_uniform_width=True)
+        self.assertEqual(syn.shape, bg.shape)
+        self.assertGreater(float(soft[32, 10:54].mean()), 40.0)
+
+        # 3) PATH2_ARMS job schedule produces exact 310 jobs (90 multiscale + 120 DeepCrack + 100 bipartite)
+        fz_mock = {"grid": {"models": ["mobilenetv3_unet", "resnet18_unet"]},
+                   "targets": ["crkwh100", "crackls315", "stone331"]}
+        jobs = build_jobs(fz_mock, reps=[0, 1, 2, 3, 4], seeds=[0, 1, 2], oracle_seeds=[0, 1, 2, 3, 4],
+                          arms=PATH2_ARMS, n=50)
+        self.assertEqual(len(jobs), 310)
+
 
 if __name__ == "__main__":
     unittest.main()

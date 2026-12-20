@@ -45,14 +45,18 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from scipy.ndimage import binary_dilation, distance_transform_edt, gaussian_filter
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import maximum_bipartite_matching
 
 from . import evalsets, grid, heldout, stats
-from .breakthrough_probe import build_veto_supervision, masked_bce_dice_loss
+from .breakthrough_probe import (build_veto_supervision, build_vm_target_pool, ensure_source_scorer,
+                                 harvest_veto_target_patches, masked_bce_dice_loss)
 from .ccic_pretrain import MEAN, STD
-from .common import (amp_dtype, load_config, load_script, log, make_grad_scaler, manifests_dir, read_json,
+from .common import (ROOT, amp_dtype, load_config, load_script, log, make_grad_scaler, manifests_dir, read_json,
                      read_manifest_csv, read_mask_256, read_rgb_256, read_square_256, save_npz_atomic, set_seed,
                      work_dir, write_json)
 from .confirm import load_freeze, load_long, per_run_pooled
+from .core_edge_adapt import get_target_split
 from .explore import (EMA_ALPHA, METRICS, ORACLE_SPLIT_SEED, check_confirm_finished, classmix_mask, confidence_weight,
                       dacs_mix, ema_update, oracle_split, sealed_halves)
 from .generator import gen_dir
@@ -66,6 +70,7 @@ ALL_ARMS = [
     "explore_proc_dark",
     "explore_proc_dark_unvetoed",
     "explore_proc_dark_thick",
+    "explore_proc_dark_multiscale",
     "explore_poisson_cutpaste",
     "explore_nnpu",
     "explore_nnpu_exact",
@@ -86,6 +91,21 @@ REVIEWER_FIX_ARMS = [
     "explore_dacs_ce_wide",
     "explore_fmu_srcpool",
 ]
+
+PATH2_ARMS = [
+    "explore_proc_dark_multiscale",
+    "dc_source_core",
+    "dc_vm_core",
+    "dc_proc_dark",
+    "dc_proc_dark_multiscale",
+    "bip_source_core",
+    "bip_vm_core",
+    "bip_poisson_cutpaste",
+    "bip_proc_dark",
+]
+
+DEEPCRACK_ARMS = {"dc_source_core", "dc_vm_core", "dc_proc_dark", "dc_proc_dark_multiscale"}
+BIPARTITE_ARMS = {"bip_source_core", "bip_vm_core", "bip_poisson_cutpaste", "bip_proc_dark"}
 
 WIDE_THR_GRID = np.concatenate([np.linspace(0.01, 0.19, 10), np.linspace(0.20, 0.80, 13)])
 
@@ -109,6 +129,8 @@ def procedural_darkening_sample(
     r_max: float = 0.85,
     sigma_d: float = 4.0,
     width_range: tuple[float, float] = (0.75, 2.20),
+    log_uniform_width: bool = False,
+    width_override: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Zero-parameter analytical multiplicative reflectance darkening on a thin stochastic walk.
 
@@ -122,7 +144,12 @@ def procedural_darkening_sample(
     dist = distance_transform_edt(~m_bin).astype(np.float32)
 
     w_lo, w_hi = float(width_range[0]), float(width_range[1])
-    width = float(rng.uniform(w_lo, w_hi))
+    if width_override is not None:
+        width = float(width_override)
+    elif log_uniform_width:
+        width = float(np.exp(rng.uniform(np.log(w_lo), np.log(w_hi))))
+    else:
+        width = float(rng.uniform(w_lo, w_hi))
     depth = float(rng.uniform(0.28, 0.72))
 
     n1 = gaussian_filter(rng.standard_normal((H, W)).astype(np.float32), sigma=float(rng.uniform(2.5, 5.0)))
@@ -153,20 +180,29 @@ def _make_hole(mask01: np.ndarray, dilate_px: int = 6, feather: float = 4.0) -> 
 
 
 def _build_proc_dark_pool_worker(args: tuple) -> str:
+    log_uniform = False
     if len(args) == 9:
         masks_npy, bgs, psrc, out_fp, n_samples, seed, tau_veto, dilate_px, sigma_d = args
         width_range, bg_groups = (0.75, 2.20), None
-    else:
+    elif len(args) == 11:
         masks_npy, bgs, psrc, out_fp, n_samples, seed, tau_veto, dilate_px, sigma_d, width_range, bg_groups = args
+    else:
+        (masks_npy, bgs, psrc, out_fp, n_samples, seed, tau_veto, dilate_px,
+         sigma_d, width_range, bg_groups, log_uniform) = args
     out_fp = Path(out_fp)
     if out_fp.exists():
         return str(out_fp)
     raw_masks = np.load(masks_npy).astype(np.float32)
-    # For thick width priors, widen the feathered corridor and spatial taper proportionally so cracks are not clipped
-    w_hi = float(width_range[1])
-    hole_dil = max(6, int(round(w_hi * 2.2)))
-    eff_sigma_d = max(float(sigma_d), float(w_hi) * 1.4)
-    holes = [_make_hole(m, dilate_px=hole_dil, feather=4.0) for m in raw_masks]
+    w_lo, w_hi = float(width_range[0]), float(width_range[1])
+    if log_uniform:
+        # Multi-scale bank of 4 discrete hole corridors (6, 8, 10, 12 px) matched per-draw to sampled w0
+        hole_levels = (6, 8, 10, 12)
+        hole_bank = {d: [_make_hole(m, dilate_px=d, feather=4.0) for m in raw_masks] for d in hole_levels}
+        hole_dil, eff_sigma_d = -1, -1.0
+    else:
+        hole_dil = max(6, int(round(w_hi * 2.2)))
+        eff_sigma_d = max(float(sigma_d), float(w_hi) * 1.4)
+        holes = [_make_hole(m, dilate_px=hole_dil, feather=4.0) for m in raw_masks]
     rng = np.random.default_rng(seed)
     imgs, ys, ws = [], [], []
     n_bg, n_m = len(bgs), len(raw_masks)
@@ -180,12 +216,24 @@ def _build_proc_dark_pool_worker(args: tuple) -> str:
         else:
             bi = int(rng.integers(0, n_bg))
         mi = k % n_m
-        syn_u8, soft_u8 = procedural_darkening_sample(
-            bgs[bi], raw_masks[mi], holes[mi], rng, sigma_d=eff_sigma_d, width_range=width_range
-        )
+        if log_uniform:
+            w0 = float(np.exp(rng.uniform(np.log(w_lo), np.log(w_hi))))
+            req_dil = max(6, int(round(w0 * 2.2)))
+            d_key = min(hole_levels, key=lambda d: abs(d - req_dil))
+            hole_k = hole_bank[d_key][mi]
+            sig_k = max(float(sigma_d), w0 * 1.4)
+            syn_u8, soft_u8 = procedural_darkening_sample(
+                bgs[bi], raw_masks[mi], hole_k, rng, sigma_d=sig_k,
+                width_range=width_range, log_uniform_width=True, width_override=w0,
+            )
+        else:
+            hole_k = holes[mi]
+            syn_u8, soft_u8 = procedural_darkening_sample(
+                bgs[bi], raw_masks[mi], hole_k, rng, sigma_d=eff_sigma_d, width_range=width_range
+            )
         if psrc is not None:
             y_p, w_p = build_veto_supervision(
-                soft_u8, holes[mi], psrc[bi], tau_veto=tau_veto, dilate_px=dilate_px,
+                soft_u8, hole_k, psrc[bi], tau_veto=tau_veto, dilate_px=dilate_px,
                 tau_pos=None, max_veto_quantile=0.90,
             )
             ws.append(w_p)
@@ -199,7 +247,8 @@ def _build_proc_dark_pool_worker(args: tuple) -> str:
     else:
         save_npz_atomic(out_fp, imgs=np.stack(imgs), y_soft=ys_arr)
     write_json(out_fp.with_suffix(".json"), dict(
-        width_range=list(width_range), hole_dil=hole_dil, sigma_d=eff_sigma_d,
+        width_range=list(width_range), log_uniform_width=bool(log_uniform),
+        hole_dil=hole_dil, sigma_d=eff_sigma_d,
         stratified_bg=bool(strat), mean_crack_pct_gt03=round(float((ys_arr > 76).mean() * 100.0), 3),
         mean_crack_pct_gt05=round(float((ys_arr > 127).mean() * 100.0), 3),
     ))
@@ -489,12 +538,90 @@ def load_native_test_set(cfg: dict, target: str) -> tuple[list[np.ndarray], torc
     return imgs, torch.from_numpy(np.stack(masks)), torch.from_numpy(np.stack(rois))
 
 
+def bipartite_boundary_counts(pred_bin: np.ndarray, gt_bin: np.ndarray, tol: int = 2,
+                              thin_pred: bool = True, thin_gt: bool = True) -> tuple[int, int, int]:
+    """Exact 1-to-1 maximum-cardinality bipartite boundary matching (Hopcroft-Karp) within Chebyshev radius `tol`.
+
+    Matches standard BSDS500 / DeepCrack `correspondPixels` 1-to-1 matching after 1-px thinning so wide ribbons
+    or sparse dotted lines cannot inflate precision/recall. Returns (tp_matched, n_pred_thin, n_gt_thin).
+    """
+    from skimage.morphology import thin
+    p = thin(pred_bin) if (thin_pred and pred_bin.any()) else pred_bin
+    g = thin(gt_bin) if (thin_gt and gt_bin.any()) else gt_bin
+    py, px = np.nonzero(p)
+    gy, gx = np.nonzero(g)
+    np_cnt, ng_cnt = int(len(py)), int(len(gy))
+    if np_cnt == 0 or ng_cnt == 0:
+        return 0, np_cnt, ng_cnt
+    H, W = g.shape
+    gt_id = np.full((H, W), -1, dtype=np.int32)
+    gt_id[gy, gx] = np.arange(ng_cnt, dtype=np.int32)
+    rows_l, cols_l = [], []
+    for dy in range(-tol, tol + 1):
+        ny = py + dy
+        valid_y = (ny >= 0) & (ny < H)
+        for dx in range(-tol, tol + 1):
+            nx = px + dx
+            ok = valid_y & (nx >= 0) & (nx < W)
+            if not ok.any():
+                continue
+            idx_p = np.nonzero(ok)[0]
+            gid = gt_id[ny[idx_p], nx[idx_p]]
+            hit = gid >= 0
+            if hit.any():
+                rows_l.append(idx_p[hit])
+                cols_l.append(gid[hit])
+    if not rows_l:
+        return 0, np_cnt, ng_cnt
+    rr = np.concatenate(rows_l)
+    cc = np.concatenate(cols_l)
+    adj = csr_matrix((np.ones(len(rr), dtype=np.int8), (rr, cc)), shape=(np_cnt, ng_cnt))
+    match = maximum_bipartite_matching(adj, perm_type="column")
+    return int((match >= 0).sum()), np_cnt, ng_cnt
+
+
+def _find_deepcrack_split(cfg: dict) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
+    """Locate official DeepCrack 300-train / 237-test split, checking dev cache before downloading."""
+    for base in (work_dir(cfg) / "cache" / "raw_ext" / "deepcrack",
+                 ROOT / "experiments" / "paper" / "cache" / "raw_ext" / "deepcrack"):
+        if base.exists():
+            tr_img = [p for p in base.rglob("train_img") if p.is_dir()]
+            tr_lab = [p for p in base.rglob("train_lab") if p.is_dir()]
+            te_img = [p for p in base.rglob("test_img") if p.is_dir()]
+            te_lab = [p for p in base.rglob("test_lab") if p.is_dir()]
+            if tr_img and tr_lab and te_img and te_lab:
+                return evalsets.pair_dirs(tr_img[0], tr_lab[0]), evalsets.pair_dirs(te_img[0], te_lab[0])
+    return get_target_split(cfg, "deepcrack")
+
+
+def load_native_deepcrack_test(cfg: dict) -> tuple[list[np.ndarray], torch.Tensor, torch.Tensor]:
+    """Load official DeepCrack held-out test images (237 images, native 384x544) for native-scale tiled eval."""
+    _, test_pairs = _find_deepcrack_split(cfg)
+    imgs, masks, rois = [], [], []
+    ref_hw = None
+    for ip, mp in test_pairs:
+        im = np.asarray(Image.open(ip).convert("RGB"), dtype=np.uint8)
+        gt = (np.asarray(Image.open(mp).convert("L")) > 127).astype(np.uint8)
+        if ref_hw is None:
+            ref_hw = im.shape[:2]
+        elif im.shape[:2] != ref_hw:
+            im = np.asarray(Image.fromarray(im).resize((ref_hw[1], ref_hw[0]), Image.BILINEAR), dtype=np.uint8)
+            gt = (np.asarray(Image.fromarray(gt * 255).resize((ref_hw[1], ref_hw[0]), Image.NEAREST)) > 127).astype(np.uint8)
+        if gt.shape != im.shape[:2]:
+            gt = (np.asarray(Image.fromarray(gt * 255).resize((im.shape[1], im.shape[0]), Image.NEAREST)) > 127).astype(np.uint8)
+        imgs.append(im)
+        masks.append(gt)
+        rois.append(np.ones(im.shape[:2], dtype=np.uint8))
+    return imgs, torch.from_numpy(np.stack(masks)), torch.from_numpy(np.stack(rois))
+
+
 @torch.no_grad()
-def scores_native_tiled(P: torch.Tensor, Y: torch.Tensor, thr: float, roi: torch.Tensor, tol: int = 2) -> dict:
-    """Memory-safe, fast native-resolution scorer (exact tolerance F1/AP + exact FP16 AP_full).
+def scores_native_tiled(P: torch.Tensor, Y: torch.Tensor, thr: float, roi: torch.Tensor, tol: int = 2,
+                        compute_bipartite: bool = True) -> dict:
+    """Memory-safe, fast native-resolution scorer (tolerance F1/AP, exact FP16 AP_full, and 1-to-1 bipartite F1).
 
     Chunks GPU ops at batch=8 (uses <128 MB VRAM even at 1024x1024) and uses 81 logit-spaced thresholds
-    on 1024x1024 (241 on <=512x512) plus O(N) exact FP16 histogram AP_full.
+    on 1024x1024 (241 on <=512x512) plus O(N) exact FP16 histogram AP_full and Hopcroft-Karp 1-to-1 bipartite F1.
     """
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     N, H, W = P.shape
@@ -504,6 +631,7 @@ def scores_native_tiled(P: torch.Tensor, Y: torch.Tensor, thr: float, roi: torch
 
     inter_s, pred_s, gt_s, union_s, roi_s = 0.0, 0.0, 0.0, 0.0, 0.0
     tp_p_thr, hit_thr = 0.0, 0.0
+    bip_tp, bip_p, bip_g = 0, 0, 0
     tp_p = torch.zeros(len(th), dtype=torch.float64, device=dev)
     n_p = torch.zeros_like(tp_p)
     hit = torch.zeros_like(tp_p)
@@ -527,6 +655,17 @@ def scores_native_tiled(P: torch.Tensor, Y: torch.Tensor, thr: float, roi: torch
             codes = p_m.view(np.uint16).astype(np.int32)
             cnt_all += np.bincount(codes, minlength=max_code)
             cnt_pos += np.bincount(codes, weights=y_m, minlength=max_code).astype(np.int64)
+
+        if compute_bipartite:
+            p_arr = p_cpu.numpy()
+            y_arr = y_cpu.numpy() > 0
+            r_arr = r_cpu.numpy() > 0
+            for j in range(len(p_arr)):
+                rj = r_arr[j]
+                tp_j, np_j, ng_j = bipartite_boundary_counts((p_arr[j] >= thr) & rj, y_arr[j] & rj, tol=tol)
+                bip_tp += tp_j
+                bip_p += np_j
+                bip_g += ng_j
 
         p = p_cpu.float().to(dev)
         y = (y_cpu > 0).float().to(dev)
@@ -563,6 +702,17 @@ def scores_native_tiled(P: torch.Tensor, Y: torch.Tensor, thr: float, roi: torch
         tp_c = np.cumsum(cp)
         ap_full = float(np.sum((tp_c / total_pos - np.r_[0.0, (tp_c / total_pos)[:-1]]) * (tp_c / np.cumsum(ca))))
 
+    bip_out = {}
+    if compute_bipartite:
+        bp = float(bip_tp) / max(float(bip_p), 1.0)
+        br = float(bip_tp) / max(float(bip_g), 1.0)
+        bip_out = {
+            f"bipartite_p_tol{tol}": bp,
+            f"bipartite_r_tol{tol}": br,
+            f"bipartite_f1_tol{tol}": float(2.0 * bp * br / max(bp + br, 1e-9)),
+            "pred_gt_area_ratio": float(pred_s / max(gt_s, 1.0)),
+        }
+
     return dict(
         dice=float(2.0 * inter_s / max(pred_s + gt_s, 1.0)),
         iou=float(inter_s / max(union_s, 1.0)),
@@ -573,6 +723,7 @@ def scores_native_tiled(P: torch.Tensor, Y: torch.Tensor, thr: float, roi: torch
             f"ap_tol{tol}": ap_from_sweep(pr_arr, rc_arr),
             f"ods_f1_tol{tol}": float(np.max(2.0 * pr_arr * rc_arr / np.maximum(pr_arr + rc_arr, 1e-9))),
         },
+        **bip_out,
         ap_full=ap_full,
         native_res=f"{H}x{W}",
     )
@@ -826,12 +977,24 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: 
     root, vroot = explore2_root(cfg), vm_root(cfg)
     pdir = root / "pools"
     pdir.mkdir(parents=True, exist_ok=True)
-    need_proc = ("explore_proc_dark" in arms) or ("explore_proc_dark_unvetoed" in arms)
+    need_proc = any(a in arms for a in ("explore_proc_dark", "explore_proc_dark_unvetoed", "dc_proc_dark", "bip_proc_dark"))
     need_proc_thick = "explore_proc_dark_thick" in arms
-    need_pois = "explore_poisson_cutpaste" in arms
+    need_proc_ms = any(a in arms for a in ("explore_proc_dark_multiscale", "dc_proc_dark_multiscale"))
+    need_pois = any(a in arms for a in ("explore_poisson_cutpaste", "bip_poisson_cutpaste"))
     need_cal = "explore_core_calibrated" in arms
-    if not (need_proc or need_proc_thick or need_pois or need_cal):
+    need_dc = any(a in DEEPCRACK_ARMS for a in arms)
+    if not (need_proc or need_proc_thick or need_proc_ms or need_pois or need_cal or need_dc):
         return
+
+    dc_adapt_pairs = None
+    if need_dc:
+        dc_adapt_pairs, dc_test_pairs = _find_deepcrack_split(cfg)
+        dc_ev_fp = root / "deepcrack" / "deepcrack_test_256.npz"
+        if not dc_ev_fp.exists():
+            dc_ev_fp.parent.mkdir(parents=True, exist_ok=True)
+            tx = np.stack([read_rgb_256(a) for a, _ in dc_test_pairs])
+            ty = np.stack([evalsets.read_gt_256(b) for _, b in dc_test_pairs])
+            save_npz_atomic(dc_ev_fp, imgs=tx, masks=ty, roi=np.ones_like(ty, dtype=np.uint8))
 
     proc_tasks, pois_tasks = [], []
     for rep in reps:
@@ -841,7 +1004,7 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: 
 
         # Pure non-neural source pools (0 B neural synthesis anywhere for proc_dark & poisson_cutpaste!)
         bg_groups = None
-        if need_proc or need_proc_thick or need_pois:
+        if need_proc or need_proc_thick or need_proc_ms or need_pois:
             bg_df = read_manifest_csv(gdir / "bg.csv")
             src_bgs = np.stack([read_square_256(p) for p in bg_df["filepath"]])
             if "domain" in bg_df.columns:
@@ -857,6 +1020,11 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: 
             proc_tasks.append((
                 str(gdir / "masks.npy"), src_bgs, None, str(rdir / "source_proc_dark_thick.npz"),
                 500, 7350 + 100 * rep + n, 0.24, 4, 4.0, (2.0, 5.5), bg_groups,
+            ))
+        if need_proc_ms and not (rdir / "source_proc_dark_multiscale.npz").exists():
+            proc_tasks.append((
+                str(gdir / "masks.npy"), src_bgs, None, str(rdir / "source_proc_dark_multiscale.npz"),
+                500, 7550 + 100 * rep + n, 0.24, 4, 4.0, (0.75, 5.5), bg_groups, True,
             ))
         rx_np = ry_np = None
         if need_pois:
@@ -884,6 +1052,11 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: 
                     str(gdir / "masks.npy"), bgs, psrc, str(rdir / f"{tgt}_proc_dark_thick.npz"),
                     500, 7400 + 100 * rep + n, tv, dp, 4.0, (2.0, 5.5), None,
                 ))
+            if need_proc_ms and not (rdir / f"{tgt}_proc_dark_multiscale.npz").exists():
+                proc_tasks.append((
+                    str(gdir / "masks.npy"), bgs, psrc, str(rdir / f"{tgt}_proc_dark_multiscale.npz"),
+                    500, 7600 + 100 * rep + n, tv, dp, 4.0, (0.75, 5.5), None, True,
+                ))
             if need_pois and not (rdir / f"{tgt}_poisson_cutpaste.npz").exists():
                 pois_tasks.append((
                     rx_np, ry_np, bgs, psrc, str(rdir / f"{tgt}_poisson_cutpaste.npz"),
@@ -892,6 +1065,39 @@ def stage_prepare(cfg: dict, reps: list[int], n: int, targets: list[str], arms: 
             if need_cal:
                 src_fp = vroot / "pools" / f"rep{rep}_N{n}" / f"{tgt}_vm_core_edge.npz"
                 build_core_calibrated_pool(src_fp, rdir / f"{tgt}_core_calibrated.npz")
+
+        if need_dc and dc_adapt_pairs is not None:
+            scorer_ck = vroot / "scorers" / f"source_core_edge_ccicenc__rep{rep}__N{n}__resnet18_unet__s0.pt"
+            if not scorer_ck.exists():
+                tr_df = read_manifest_csv(manifests_dir(cfg) / f"rep{rep}" / f"train_N{n}.csv")
+                rx_dc = torch.from_numpy(np.stack([read_rgb_256(p) for p in tr_df["filepath"]]))
+                ry_dc = torch.from_numpy(np.stack([read_mask_256(p) for p in tr_df["mask_filepath"]]))
+                vx_dc, vy_dc = evalsets.load(cfg, f"val_rep{rep}")
+                sx_dc, sy_dc, sc_dc = load_pool(grid.pool_spec_path(cfg, "core_edge", rep, n))
+                scorer_ck = ensure_source_scorer(
+                    cfg, vroot, rep, n, rx_dc, ry_dc, torch.from_numpy(vx_dc), torch.from_numpy(vy_dc),
+                    (torch.from_numpy(sx_dc), torch.from_numpy(sy_dc), sc_dc),
+                )
+            dc_bgs, dc_psrc, dc_vmeta = harvest_veto_target_patches(
+                cfg, scorer_ck, "deepcrack", dc_adapt_pairs, root / "deepcrack" / "veto_bgs" / f"rep{rep}"
+            )
+            tv_dc, dp_dc, tp_dc = float(dc_vmeta["tau_veto"]), int(dc_vmeta["dilate_px"]), float(dc_vmeta["tau_pos"])
+            if "dc_vm_core" in arms and not (rdir / "deepcrack_vm_core_edge.npz").exists():
+                build_vm_target_pool(
+                    gdir, dc_bgs, dc_psrc, rdir / "deepcrack_vm_core_edge.npz", 500,
+                    seed=7700 + 100 * rep + n, generator_kind="core_edge", sigma_d=4.0,
+                    tau_veto=tv_dc, dilate_px=dp_dc, tau_pos=tp_dc,
+                )
+            if "dc_proc_dark" in arms and not (rdir / "deepcrack_proc_dark.npz").exists():
+                proc_tasks.append((
+                    str(gdir / "masks.npy"), dc_bgs, dc_psrc, str(rdir / "deepcrack_proc_dark.npz"),
+                    500, 7750 + 100 * rep + n, tv_dc, dp_dc, 4.0,
+                ))
+            if "dc_proc_dark_multiscale" in arms and not (rdir / "deepcrack_proc_dark_multiscale.npz").exists():
+                proc_tasks.append((
+                    str(gdir / "masks.npy"), dc_bgs, dc_psrc, str(rdir / "deepcrack_proc_dark_multiscale.npz"),
+                    500, 7800 + 100 * rep + n, tv_dc, dp_dc, 4.0, (0.75, 5.5), None, True,
+                ))
 
     if proc_tasks or pois_tasks:
         log(f"[explore_v2] preparing {len(proc_tasks)} procedural + {len(pois_tasks)} Poisson pools on {workers} CPUs...")
@@ -919,26 +1125,52 @@ def build_jobs(fz: dict, reps: list[int], seeds: list[int], oracle_seeds: list[i
                             name=f"oracle_conv_{model}_s{seed}_{tgt}",
                         ))
             continue
-        if arm == "tiled_source_core":
+        if arm in ("tiled_source_core", "bip_source_core"):
             # Source-only is target-independent: train ONCE per (rep, model, seed) and evaluate all 3 targets!
+            arm_seeds = seeds[:1] if arm in BIPARTITE_ARMS else seeds
             for rep in reps:
                 for model in models:
-                    for seed in seeds:
+                    for seed in arm_seeds:
                         jobs.append(dict(
                             arm=arm, kind="source_only", rep=int(rep), n=int(n), model=model, seed=int(seed),
                             encoder="ccic", target="all", targets=list(targets), src_pool="core_edge", epochs=25,
                             name=f"rep{rep}_N{n}_{model}_s{seed}",
                         ))
             continue
+        if arm in DEEPCRACK_ARMS:
+            for rep in reps:
+                for model in models:
+                    for seed in seeds:
+                        if arm == "dc_source_core":
+                            jobs.append(dict(
+                                arm=arm, kind="source_only", rep=int(rep), n=int(n), model=model, seed=int(seed),
+                                encoder="ccic", target="deepcrack", targets=["deepcrack"], src_pool="core_edge",
+                                epochs=25, name=f"rep{rep}_N{n}_{model}_s{seed}_deepcrack",
+                            ))
+                        else:
+                            sp_map = {
+                                "dc_vm_core": "core_edge",
+                                "dc_proc_dark": "proc_dark_src",
+                                "dc_proc_dark_multiscale": "proc_dark_multiscale_src",
+                            }
+                            jobs.append(dict(
+                                arm=arm, kind="vm_pool", rep=int(rep), n=int(n), model=model, seed=int(seed),
+                                encoder="ccic", target="deepcrack", src_pool=sp_map[arm], epochs=25,
+                                name=f"rep{rep}_N{n}_{model}_s{seed}_deepcrack",
+                            ))
+            continue
+        arm_seeds = seeds[:1] if arm in BIPARTITE_ARMS else seeds
         for rep in reps:
             for model in models:
-                for seed in seeds:
+                for seed in arm_seeds:
                     for tgt in targets:
-                        if arm in ("explore_proc_dark", "explore_proc_dark_unvetoed"):
+                        if arm in ("explore_proc_dark", "explore_proc_dark_unvetoed", "bip_proc_dark"):
                             k, sp = "vm_pool", "proc_dark_src"
                         elif arm == "explore_proc_dark_thick":
                             k, sp = "vm_pool", "proc_dark_thick_src"
-                        elif arm == "explore_poisson_cutpaste":
+                        elif arm == "explore_proc_dark_multiscale":
+                            k, sp = "vm_pool", "proc_dark_multiscale_src"
+                        elif arm in ("explore_poisson_cutpaste", "bip_poisson_cutpaste"):
                             k, sp = "vm_pool", "poisson_src"
                         elif arm == "explore_core_calibrated":
                             k, sp = "vm_pool", "core_edge"
@@ -954,7 +1186,7 @@ def build_jobs(fz: dict, reps: list[int], seeds: list[int], oracle_seeds: list[i
                             k, sp = "fmu", None
                         elif arm == "explore_fmu_srcpool":
                             k, sp = "fmu_srcpool", "core_edge"
-                        elif arm == "tiled_vm_core":
+                        elif arm in ("tiled_vm_core", "bip_vm_core"):
                             k, sp = "vm_pool", "core_edge"
                         elif arm == "tiled_vm_iad":
                             k, sp = "vm_pool", "iad_cpl"
@@ -984,13 +1216,19 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
 
     def tgt_eval_256(t):
         if ("ev256", t) not in cache:
-            z = np.load(vroot / "evalsets" / f"{t}_test.npz")
+            if t == "deepcrack":
+                z = np.load(root / "deepcrack" / "deepcrack_test_256.npz")
+            else:
+                z = np.load(vroot / "evalsets" / f"{t}_test.npz")
             cache[("ev256", t)] = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["masks"]), torch.from_numpy(z["roi"]))
         return cache[("ev256", t)]
 
     def tgt_eval_native(t):
         if ("evnat", t) not in cache:
-            cache[("evnat", t)] = load_native_test_set(cfg, t)
+            if t == "deepcrack":
+                cache[("evnat", t)] = load_native_deepcrack_test(cfg)
+            else:
+                cache[("evnat", t)] = load_native_test_set(cfg, t)
         return cache[("evnat", t)]
 
     def src_rep(rep, n, pool_name):
@@ -1006,6 +1244,9 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
                 sp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_soft"]), 255.0)
             elif pool_name == "proc_dark_thick_src":
                 z = np.load(root / "pools" / f"rep{rep}_N{n}" / "source_proc_dark_thick.npz")
+                sp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_soft"]), 255.0)
+            elif pool_name == "proc_dark_multiscale_src":
+                z = np.load(root / "pools" / f"rep{rep}_N{n}" / "source_proc_dark_multiscale.npz")
                 sp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_soft"]), 255.0)
             elif pool_name == "poisson_src":
                 z = np.load(root / "pools" / f"rep{rep}_N{n}" / "source_poisson.npz")
@@ -1047,7 +1288,7 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
         nat_ev = {t: tgt_eval_native(t)}
         tp, traw, pi_p = None, None, 0.015
 
-        if arm == "explore_proc_dark":
+        if arm in ("explore_proc_dark", "dc_proc_dark", "bip_proc_dark"):
             z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_proc_dark.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
         elif arm == "explore_proc_dark_unvetoed":
@@ -1058,14 +1299,20 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
         elif arm == "explore_proc_dark_thick":
             z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_proc_dark_thick.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
-        elif arm == "explore_poisson_cutpaste":
+        elif arm in ("explore_proc_dark_multiscale", "dc_proc_dark_multiscale"):
+            z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_proc_dark_multiscale.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+        elif arm in ("explore_poisson_cutpaste", "bip_poisson_cutpaste"):
             z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_poisson_cutpaste.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
         elif arm == "explore_core_calibrated":
             z = np.load(root / "pools" / f"rep{rep}_N{n}" / f"{t}_core_calibrated.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
-        elif arm == "tiled_vm_core":
+        elif arm in ("tiled_vm_core", "bip_vm_core"):
             z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_vm_core_edge.npz")
+            tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
+        elif arm == "dc_vm_core":
+            z = np.load(root / "pools" / f"rep{rep}_N{n}" / "deepcrack_vm_core_edge.npz")
             tp = (torch.from_numpy(z["imgs"]), torch.from_numpy(z["y_pure"]), torch.from_numpy(z["w_pure"]))
         elif arm == "tiled_vm_iad":
             z = np.load(vroot / "pools" / f"rep{rep}_N{n}" / f"{t}_vm_iad.npz")
@@ -1098,12 +1345,14 @@ def stage_run(cfg: dict, preset: str, workers: int, reps_arg: str | None = None,
     n_reps_all = int(fz["grid"]["replicates"])
     all_seeds = [int(s) for s in fz["grid"]["seeds"]]
 
-    reps = [int(x) for x in reps_arg.split(",")] if reps_arg else list(range(5 if preset in ("fast", "fixes") else n_reps_all))
-    seeds = [int(x) for x in seeds_arg.split(",")] if seeds_arg else (all_seeds[:3] if preset in ("fast", "fixes") else all_seeds)
+    reps = [int(x) for x in reps_arg.split(",")] if reps_arg else list(range(5 if preset in ("fast", "fixes", "path2") else n_reps_all))
+    seeds = [int(x) for x in seeds_arg.split(",")] if seeds_arg else (all_seeds[:3] if preset in ("fast", "fixes", "path2") else all_seeds)
     if arms_arg:
         arms = [x.strip() for x in arms_arg.split(",")]
     elif preset == "fixes":
         arms = list(REVIEWER_FIX_ARMS)
+    elif preset == "path2":
+        arms = list(PATH2_ARMS)
     else:
         arms = list(ALL_ARMS)
 
@@ -1138,6 +1387,8 @@ def _load_explore2_long(root: Path, targets: list[str], tiled: bool = False) -> 
     for fp in sorted(rdir.rglob("*.json")):
         d = read_json(fp)
         m = d.get("meta", {})
+        if m.get("arm") in BIPARTITE_ARMS:
+            continue
         block = d.get(key, {})
         for t, sc in block.items():
             if t not in tset or not isinstance(sc, dict):
@@ -1246,6 +1497,7 @@ def stage_report(cfg: dict):
     b_arms_all = [
         "tiled_source_core", "tiled_vm_cutpaste", "tiled_vm_iad",
         "explore_proc_dark", "explore_proc_dark_unvetoed", "explore_proc_dark_thick",
+        "explore_proc_dark_multiscale",
         "explore_poisson_cutpaste", "explore_nnpu", "explore_nnpu_exact",
         "explore_dacs_ce", "explore_dacs_ce_wide", "explore_fmu", "explore_fmu_srcpool",
         "explore_core_calibrated",
@@ -1337,7 +1589,11 @@ def stage_report(cfg: dict):
     ]
     proc_pairs = [
         ("explore_proc_dark", ["explore_proc_dark_unvetoed", "explore_proc_dark_thick",
+                               "explore_proc_dark_multiscale",
                                "tiled_source_core", "tiled_vm_core", "tiled_vm_iad"]),
+        ("explore_proc_dark_multiscale", ["tiled_source_core", "tiled_vm_core", "tiled_vm_iad",
+                                          "tiled_vm_cutpaste", "explore_poisson_cutpaste",
+                                          "explore_proc_dark_thick"]),
         ("explore_proc_dark_thick", ["tiled_source_core", "tiled_vm_core", "tiled_vm_iad",
                                      "tiled_vm_cutpaste", "explore_poisson_cutpaste"]),
     ]
@@ -1434,6 +1690,110 @@ def stage_report(cfg: dict):
                 f"{at:.4f} ± {at_sd:.4f} | {ot:.4f} | {ft_m:.4f} | {ft_r:.4f} | {c5_m:.4f} | {c5_r:.4f} |"
             )
 
+    # Section 8: Thick-Crack DeepCrack Stress Test (4.33% crack px, official 300/237 split)
+    dc_rows = []
+    for fp in sorted((root / "results").rglob("*.json")):
+        d = read_json(fp)
+        m = d.get("meta", {})
+        if m.get("arm") not in DEEPCRACK_ARMS:
+            continue
+        sc256 = d.get("test", {}).get("deepcrack", {})
+        sctil = d.get("test_tiled", {}).get("deepcrack", {})
+        if not sctil:
+            continue
+        dc_rows.append(dict(
+            arm=m["arm"], rep=int(m.get("rep", -1)), model=m["model"], seed=int(m.get("seed", 0)),
+            target="deepcrack",
+            f1_256=float(sc256.get("f1_tol2", float("nan"))),
+            dice_256=float(sc256.get("dice", float("nan"))),
+            f1_tol2=float(sctil.get("f1_tol2", float("nan"))),
+            ap_tol2=float(sctil.get("ap_tol2", float("nan"))),
+            ap_full=float(sctil["ap_full"]) if sctil.get("ap_full") is not None else float("nan"),
+            ods_f1_tol2=float(sctil.get("ods_f1_tol2", float("nan"))),
+            dice=float(sctil.get("dice", float("nan"))),
+            iou=float(sctil.get("iou", float("nan"))),
+            bipartite_f1_tol2=float(sctil.get("bipartite_f1_tol2", float("nan"))),
+            pred_gt_area_ratio=float(sctil.get("pred_gt_area_ratio", float("nan"))),
+        ))
+    if dc_rows:
+        df_dc = pd.DataFrame(dc_rows)
+        df_dc.to_csv(root / "path2_deepcrack.csv", index=False)
+        lines += [
+            "",
+            "## 8. Thick-Crack Cross-Sensor Stress Test: DeepCrack (4.33% Crack Px, Native 384x544 Tiled)",
+            "",
+            "| arm | 256 F1 | Tiled F1@tol2 | Tiled AP@tol2 | Tiled AP_full | Pixel Dice | Pixel IoU | Bipartite F1@tol2 | Area Ratio | MobV3 F1 | Res18 F1 |",
+            "|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for arm in sorted(df_dc["arm"].unique()):
+            g = df_dc[df_dc["arm"] == arm]
+            m3 = g[g["model"] == "mobilenetv3_unet"]["f1_tol2"].mean()
+            r18 = g[g["model"] == "resnet18_unet"]["f1_tol2"].mean()
+            lines.append(
+                f"| {arm} | {g['f1_256'].mean():.4f} | {g['f1_tol2'].mean():.4f} | {g['ap_tol2'].mean():.4f} | "
+                f"{g['ap_full'].mean():.4f} | {g['dice'].mean():.4f} | {g['iou'].mean():.4f} | "
+                f"{g['bipartite_f1_tol2'].mean():.4f} | {g['pred_gt_area_ratio'].mean():.2f} | {m3:.4f} | {r18:.4f} |"
+            )
+        lines += [
+            "",
+            "| A | B | metric | R | delta | 95% CI | p | wins (reps) |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for a_dc in ("dc_proc_dark_multiscale", "dc_proc_dark", "dc_vm_core"):
+            for b_dc in ("dc_source_core", "dc_vm_core", "dc_proc_dark"):
+                if a_dc == b_dc or a_dc not in set(df_dc["arm"]) or b_dc not in set(df_dc["arm"]):
+                    continue
+                for met in ("f1_tol2", "ap_tol2", "dice", "bipartite_f1_tol2"):
+                    r = _paired_summary(df_dc, a_dc, b_dc, "deepcrack", "both", met, targets=["deepcrack"])
+                    if r:
+                        lines.append(
+                            f"| {r['A']} | {r['B']} | {r['metric']} | {r['n_reps']} | "
+                            f"{r['delta']:+.4f} | [{r['lo']:+.4f}, {r['hi']:+.4f}] | {r['p']:.4f} | {r['wins']} |"
+                        )
+
+    # Section 9: 1-to-1 Bipartite Boundary Matching Verification on Sealed Native Tiled Targets
+    bip_rows = []
+    for fp in sorted((root / "results").rglob("*.json")):
+        d = read_json(fp)
+        m = d.get("meta", {})
+        arm = m.get("arm")
+        if arm not in (BIPARTITE_ARMS | {"explore_proc_dark_multiscale"}):
+            continue
+        if arm == "explore_proc_dark_multiscale" and int(m.get("seed", 0)) != 0:
+            continue
+        for t, sctil in d.get("test_tiled", {}).items():
+            if t not in set(targets) or "bipartite_f1_tol2" not in sctil:
+                continue
+            bip_rows.append(dict(
+                arm=arm, rep=int(m.get("rep", -1)), model=m["model"], seed=int(m.get("seed", 0)), target=t,
+                f1_tol2=float(sctil["f1_tol2"]),
+                bipartite_f1_tol2=float(sctil["bipartite_f1_tol2"]),
+                bipartite_p_tol2=float(sctil["bipartite_p_tol2"]),
+                bipartite_r_tol2=float(sctil["bipartite_r_tol2"]),
+                dice=float(sctil["dice"]),
+                iou=float(sctil["iou"]),
+                ap_full=float(sctil["ap_full"]) if sctil.get("ap_full") is not None else float("nan"),
+                pred_gt_area_ratio=float(sctil["pred_gt_area_ratio"]),
+            ))
+    if bip_rows:
+        df_bip = pd.DataFrame(bip_rows)
+        df_bip.to_csv(root / "path2_bipartite.csv", index=False)
+        lines += [
+            "",
+            "## 9. Exact 1-to-1 Bipartite Boundary Matching (Hopcroft-Karp After Thinning, Sealed Native Tiled, R=5 s0)",
+            "",
+            "| arm | Dilated F1@tol2 | 1-to-1 Bipartite F1@tol2 | Bip. Prec | Bip. Rec | Pixel Dice | Pixel IoU | AP_full | Pred/GT Area |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+        for arm in sorted(df_bip["arm"].unique()):
+            g = df_bip[df_bip["arm"] == arm]
+            lines.append(
+                f"| {arm} | {g['f1_tol2'].mean():.4f} | {g['bipartite_f1_tol2'].mean():.4f} | "
+                f"{g['bipartite_p_tol2'].mean():.4f} | {g['bipartite_r_tol2'].mean():.4f} | "
+                f"{g['dice'].mean():.4f} | {g['iou'].mean():.4f} | {g['ap_full'].mean():.4f} | "
+                f"{g['pred_gt_area_ratio'].mean():.2f} |"
+            )
+
     rep_fp = root / "report_explore_v2.md"
     rep_fp.write_text("\n".join(lines) + "\n")
     if cmp_rows:
@@ -1454,7 +1814,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     pr = sub.add_parser("run")
     pr.add_argument("--config", required=True)
-    pr.add_argument("--preset", choices=["fast", "full", "fixes"], default="fast")
+    pr.add_argument("--preset", choices=["fast", "full", "fixes", "path2"], default="fast")
     pr.add_argument("--workers", type=int, default=6)
     pr.add_argument("--reps", default=None, help="Comma-separated rep indices (default: 0..4 fast/fixes, 0..11 full)")
     pr.add_argument("--seeds", default=None, help="Comma-separated seeds (default: 0,1,2 fast/fixes, all 5 full)")
