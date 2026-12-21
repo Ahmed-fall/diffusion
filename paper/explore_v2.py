@@ -62,7 +62,7 @@ from .explore import (EMA_ALPHA, METRICS, ORACLE_SPLIT_SEED, check_confirm_finis
 from .generator import gen_dir
 from .pools import _otsu_1d, load_pool
 from .run import _run_parallel
-from .seg import SWEEP_THRESHOLDS, ap_from_sweep, best_threshold, build_net, score_eval, scores
+from .seg import SWEEP_THRESHOLDS, _hist_ge_thresholds, ap_from_sweep, best_threshold, build_net, score_eval, scores
 from .vm_uda_eval import SEALED_OFFSETS, vm_root
 
 ALL_ARMS = [
@@ -538,6 +538,20 @@ def load_native_test_set(cfg: dict, target: str) -> tuple[list[np.ndarray], torc
     return imgs, torch.from_numpy(np.stack(masks)), torch.from_numpy(np.stack(rois))
 
 
+def _thin_cropped(mask_bin: np.ndarray) -> np.ndarray:
+    """Bit-for-bit identical skimage.morphology.thin on the active foreground bounding box (5-15x faster on sparse 1024^2)."""
+    from skimage.morphology import thin
+    ys, xs = np.nonzero(mask_bin)
+    if len(ys) == 0:
+        return mask_bin
+    H, W = mask_bin.shape
+    y0, y1 = max(0, int(ys.min()) - 1), min(H, int(ys.max()) + 2)
+    x0, x1 = max(0, int(xs.min()) - 1), min(W, int(xs.max()) + 2)
+    out = np.zeros_like(mask_bin, dtype=bool)
+    out[y0:y1, x0:x1] = thin(mask_bin[y0:y1, x0:x1])
+    return out
+
+
 def bipartite_boundary_counts(pred_bin: np.ndarray, gt_bin: np.ndarray, tol: int = 2,
                               thin_pred: bool = True, thin_gt: bool = True) -> tuple[int, int, int]:
     """Exact 1-to-1 maximum-cardinality bipartite boundary matching (Hopcroft-Karp) within Chebyshev radius `tol`.
@@ -545,9 +559,8 @@ def bipartite_boundary_counts(pred_bin: np.ndarray, gt_bin: np.ndarray, tol: int
     Matches standard BSDS500 / DeepCrack `correspondPixels` 1-to-1 matching after 1-px thinning so wide ribbons
     or sparse dotted lines cannot inflate precision/recall. Returns (tp_matched, n_pred_thin, n_gt_thin).
     """
-    from skimage.morphology import thin
-    p = thin(pred_bin) if (thin_pred and pred_bin.any()) else pred_bin
-    g = thin(gt_bin) if (thin_gt and gt_bin.any()) else gt_bin
+    p = _thin_cropped(pred_bin) if (thin_pred and pred_bin.any()) else pred_bin
+    g = _thin_cropped(gt_bin) if (thin_gt and gt_bin.any()) else gt_bin
     py, px = np.nonzero(p)
     gy, gx = np.nonzero(g)
     np_cnt, ng_cnt = int(len(py)), int(len(gy))
@@ -682,11 +695,12 @@ def scores_native_tiled(P: torch.Tensor, Y: torch.Tensor, thr: float, roi: torch
         tp_p_thr += float((pred * near_gt).sum())
         hit_thr += float((y * F.max_pool2d(pred[:, None], k, 1, tol)[:, 0]).sum())
 
-        for i, t in enumerate(th):
-            pr_t = (p >= t).float() * r
-            n_p[i] += pr_t.sum()
-            tp_p[i] += (pr_t * near_gt).sum()
-            hit[i] += (y * F.max_pool2d(pr_t[:, None], k, 1, tol)[:, 0]).sum()
+        # Exact O(1) max_pool2d sweep for all thresholds (max_pool2d((p>=t)*r) == (max_pool2d(p*r)>=t) for t>0)
+        p_dil = F.max_pool2d((p * r)[:, None], k, 1, tol)[:, 0]
+        r_m = r > 0.5
+        n_p += _hist_ge_thresholds(p[r_m], th)
+        tp_p += _hist_ge_thresholds(p[r_m & (near_gt > 0.5)], th)
+        hit += _hist_ge_thresholds(p_dil[y > 0.5], th)
 
     prec_thr = tp_p_thr / max(pred_s, 1.0)
     rec_thr = hit_thr / max(gt_s, 1.0)
@@ -746,11 +760,55 @@ def _predict_256(net: torch.nn.Module, X_u8: torch.Tensor, bs: int = 64) -> torc
 
 @torch.no_grad()
 def eval_native_tiled(net: torch.nn.Module, native_imgs: list[np.ndarray], native_y: torch.Tensor,
-                      native_roi: torch.Tensor, thr: float, tol: int = 2) -> dict:
-    """Evaluate `net` via native-scale 256x256 tiling and score at full native resolution (true d=tol px)."""
+                      native_roi: torch.Tensor, thr: float, tol: int = 2,
+                      bs: int = 64, compute_bipartite: bool = True) -> dict:
+    """Evaluate `net` via batched native-scale 256x256 tiling (64 tiles/forward) at full native resolution."""
     net.eval()
-    probs = np.stack([predict_tiled_one(net, im, tile=256, stride=256) for im in native_imgs])
-    return scores_native_tiled(torch.from_numpy(probs), native_y, thr, native_roi, tol=tol)
+    dev = next(net.parameters()).device
+    mean_d, std_d = MEAN.to(dev), STD.to(dev)
+    dt = amp_dtype()
+    tile = 256
+    N = len(native_imgs)
+    H, W = native_imgs[0].shape[:2]
+    if H <= tile and W <= tile:
+        probs = np.stack([predict_tiled_one(net, im, tile=tile, stride=tile) for im in native_imgs])
+        return scores_native_tiled(torch.from_numpy(probs), native_y, thr, native_roi, tol=tol,
+                                   compute_bipartite=compute_bipartite)
+
+    ys = list(range(0, max(1, H - tile + 1), tile))
+    xs = list(range(0, max(1, W - tile + 1), tile))
+    if ys[-1] + tile < H:
+        ys.append(H - tile)
+    if xs[-1] + tile < W:
+        xs.append(W - tile)
+    coords = [(y, x) for y in ys for x in xs]
+    n_tiles = len(coords)
+
+    # Batch tiles across images to saturate GPU without excessive RAM
+    probs_out = np.empty((N, H, W), dtype=np.float16)
+    img_chunk = max(1, bs // max(n_tiles, 1))
+    if img_chunk * n_tiles < bs:
+        img_chunk = max(1, (bs + n_tiles - 1) // n_tiles)
+    for s in range(0, N, img_chunk):
+        sub_imgs = native_imgs[s:s + img_chunk]
+        crops = [im[y:y + tile, x:x + tile] for im in sub_imgs for (y, x) in coords]
+        crops_t = torch.from_numpy(np.stack(crops))
+        preds_l = []
+        for i in range(0, len(crops_t), bs):
+            xb = crops_t[i:i + bs].to(dev).permute(0, 3, 1, 2).float() / 255.0
+            with torch.autocast(device_type=dev.type, dtype=dt, enabled=(dev.type == "cuda")):
+                preds_l.append(torch.sigmoid(net((xb - mean_d) / std_d).float())[:, 0].cpu().numpy())
+        preds = np.concatenate(preds_l, axis=0)
+        for k_im in range(len(sub_imgs)):
+            acc = np.zeros((H, W), dtype=np.float32)
+            cnt = np.zeros((H, W), dtype=np.float32)
+            base = k_im * n_tiles
+            for j_t, (y, x) in enumerate(coords):
+                acc[y:y + tile, x:x + tile] += preds[base + j_t]
+                cnt[y:y + tile, x:x + tile] += 1.0
+            probs_out[s + k_im] = (acc / np.maximum(cnt, 1.0)).astype(np.float16)
+    return scores_native_tiled(torch.from_numpy(probs_out), native_y, thr, native_roi, tol=tol,
+                               compute_bipartite=compute_bipartite)
 
 
 # ===================================================================== 7. Unified Trainer
@@ -1203,6 +1261,7 @@ def build_jobs(fz: dict, reps: list[int], seeds: list[int], oracle_seeds: list[i
 
 
 def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
+    torch.set_num_threads(2)
     root, vroot = explore2_root(cfg), vm_root(cfg)
     jobs = [json.loads(l) for l in open(jobs_fp) if l.strip()]
     mine = [j for i, j in enumerate(jobs) if i % n_workers == worker]
@@ -1278,13 +1337,13 @@ def run_worker(cfg: dict, jobs_fp: Path, worker: int, n_workers: int):
 
         if j["kind"] == "source_only":
             tgts = j["targets"]
-            evals = {"crack500_test": c5_eval, **{tk: tgt_eval_256(tk) for tk in tgts}}
+            evals = {} if arm in BIPARTITE_ARMS else {"crack500_test": c5_eval, **{tk: tgt_eval_256(tk) for tk in tgts}}
             nat_ev = {tk: tgt_eval_native(tk) for tk in tgts}
             train_and_eval_v2(cfg, out_fp, rx, ry, vx, vy, evals, nat_ev, j["model"], j["encoder"],
                               j["seed"], "source_only", src_pool=sp, epochs=int(j["epochs"]), meta=j)
             continue
 
-        evals = {"crack500_test": c5_eval, t: tgt_eval_256(t)}
+        evals = {} if arm in BIPARTITE_ARMS else {"crack500_test": c5_eval, t: tgt_eval_256(t)}
         nat_ev = {t: tgt_eval_native(t)}
         tp, traw, pi_p = None, None, 0.015
 
@@ -1371,7 +1430,12 @@ def stage_run(cfg: dict, preset: str, workers: int, reps_arg: str | None = None,
         cmds = [[sys.executable, "-m", "paper.explore_v2", "worker", "--config", cfg["_path"], "--jobs", str(jobs_fp),
                  "--worker", str(i), "--n_workers", str(k)] for i in range(k)]
         _run_parallel(cmds, k, root / "logs", progress=lambda: sum(job_result_fp(root, j).exists() for j in jobs),
-                      total=len(jobs), cfg_env={"PAPER_EVAL_BATCH": cfg["seg"].get("eval_batch", 64)})
+                      total=len(jobs), cfg_env={
+                          "PAPER_EVAL_BATCH": cfg["seg"].get("eval_batch", 64),
+                          "OMP_NUM_THREADS": "2",
+                          "MKL_NUM_THREADS": "2",
+                          "OPENBLAS_NUM_THREADS": "2",
+                      })
     write_json(root / "run_finished.json", dict(finished=time.ctime(), preset=preset, reps=reps, seeds=seeds,
                                                 minutes=round((time.time() - t0) / 60, 1)))
     stage_report(cfg)

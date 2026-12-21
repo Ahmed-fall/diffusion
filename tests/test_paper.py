@@ -1053,6 +1053,31 @@ class TestExploreV2(unittest.TestCase):
                           arms=PATH2_ARMS, n=50)
         self.assertEqual(len(jobs), 310)
 
+        # 4) Exactness of O(1) max_pool2d _hist_ge_thresholds + tol_pr_sweep vs naive threshold loop
+        import torch
+        import torch.nn.functional as F
+        from paper.seg import _hist_ge_thresholds, tol_pr_sweep
+        th = torch.tensor([0.1, 0.25, 0.5, 0.75, 0.9], dtype=torch.float32)
+        vals = torch.tensor([0.0, 0.05, 0.1, 0.1, 0.25, 0.49, 0.5, 0.9, 1.0], dtype=torch.float32)
+        got = _hist_ge_thresholds(vals, th)
+        exp = torch.tensor([(vals >= t).sum().item() for t in th], dtype=torch.float64)
+        self.assertTrue(torch.equal(got, exp))
+
+        torch.manual_seed(0)
+        P = torch.rand(2, 32, 32)
+        Y = (torch.rand(2, 32, 32) > 0.95).to(torch.uint8)
+        R = torch.ones(2, 32, 32, dtype=torch.uint8)
+        R[:, :4, :] = 0
+        _, pr_fast, rc_fast = tol_pr_sweep(P, Y, roi=R, tol=2, thresholds=th)
+        for i, t in enumerate(th):
+            yf = (Y > 0).float() * R.float()
+            near_gt = F.max_pool2d(yf[:, None], 5, 1, 2)[:, 0]
+            pred = (P >= t).float() * R.float()
+            pr_ref = float((pred * near_gt).sum() / pred.sum().clamp_min(1.0)) if pred.sum() > 0 else 1.0
+            rc_ref = float((yf * F.max_pool2d(pred[:, None], 5, 1, 2)[:, 0]).sum() / yf.sum().clamp_min(1.0))
+            self.assertAlmostEqual(float(pr_fast[i]), pr_ref, places=6)
+            self.assertAlmostEqual(float(rc_fast[i]), rc_ref, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
